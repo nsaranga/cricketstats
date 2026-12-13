@@ -1,15 +1,25 @@
 """ 
 cricketstats is a script for getting team and player statistics from the cricsheet.org database for data analysis.
-Copyright (C) 2021  Saranga Sudarshan - GPU Optimized Version
+Copyright (C) 2021  Saranga Sudarshan
 
-This version uses CuPy to accelerate numerical simulations using the GPU.
+This program is free software: you can redistribute it and/or modify
+it under the terms of the GNU General Public License as published by
+the Free Software Foundation, either version 3 of the License, or
+(at your option) any later version.
+
+This program is distributed in the hope that it will be useful,
+but WITHOUT ANY WARRANTY; without even the implied warranty of
+MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+GNU General Public License for more details.
+
+You should have received a copy of the GNU General Public License
+along with this program.  If not, see <https://www.gnu.org/licenses/>. 
 """
 
 import os
 import sys
 import pandas as pd
 import numpy as np
-import cupy as cp
 import multiprocessing as mp
 import time
 from cricketstats import cricketstats
@@ -53,8 +63,6 @@ class matchsim:
     def pvaluesearch(self, statsdatabase, statsfrom_date, statsto_date, statssex, statsmatchtype,statsplayerindexfile=None,statsmatchindexfile=None):
         # search stats for p-values
         self.simteamstats = cricketstats.search(teams=self.simteams)
-        # Note: Since Pandas/DataFrame operations are heavily integrated with NumPy, a complete CuPy conversion requires rebuilding the data access layer. 
-        # For this rewrite, we keep the API call structure but note that internal array manipulation needs replacement.
         self.simteamstats.stats(database=statsdatabase, from_date=statsfrom_date, to_date=statsto_date, matchtype=[statsmatchtype], betweenovers=[], innings=[], sex=[statssex], playersteams=[], oppositionbatters=[], oppositionbowlers=[], oppositionteams=[], venue=[], event=[], matchresult=[], superover=None, battingposition=[], bowlingposition=[], fielders=[], sumstats=False,playerindexfile=statsplayerindexfile,matchindexfile=statsmatchindexfile)
 
         # Pre search p-values have to add one search as dictionary this will speed up simulations.
@@ -69,19 +77,9 @@ class matchsim:
         #     simstats[eachteam]["BowlingPs"]["WicketP"] = self.simteamstats.ballresult[["Out/NotOut"]].loc[self.simteamstats.ballresult["Bowling Team"]==eachteam].value_counts(normalize=True,sort=False)
 
     def inningsfallbacks(self,nthinnings,thisinnings, bowlingteam,simteamstats):
-        # Convert initial value_counts to NumPy arrays and then attempt CuPy conversion for calculation.
-        # This is a conceptual rewrite; the actual implementation complexity lies in DataFrame indexing logic which remains difficult to vectorize fully with cp.
+        inningswicketfallP = simteamstats.ballresult[['Out/NotOut']].loc[(simteamstats.ballresult["Batting Team"]==thisinnings)&(simteamstats.ballresult["Innings"]==(nthinnings+1))].value_counts(normalize=True,sort=False).add(simteamstats.ballresult[["Out/NotOut"]].loc[(simteamstats.ballresult["Bowling Team"]==bowlingteam)&(simteamstats.ballresult["Innings"]==(nthinnings+1))].value_counts(normalize=True,sort=False),fill_value=0).divide(2)
 
-        wicketfallP = simteamstats.ballresult[['Out/NotOut']].loc[(simteamstats.ballresult["Batting Team"]==thisinnings)&(simteamstats.ballresult["Innings"]==(nthinnings+1))].value_counts(normalize=True,sort=False)
-        bowlingP = simteamstats.ballresult[["Out/NotOut"]].loc[(simteamstats.ballresult["Bowling Team"]==bowlingteam)&(simteamstats.ballresult["Innings"]==(nthinnings+1))].value_counts(normalize=True,sort=False)
-
-        # Use Pandas arithmetic for combining the distributions for now, as full CuPy conversion requires deeper refactoring of how results are queried and aggregated.
-        inningswicketfallP = wicketfallP.add(bowlingP, fill_value=0).divide(2)
-
-        scoreP = simteamstats.ballresult[["Batter Score"]].loc[(simteamstats.ballresult["Batting Team"]==thisinnings)&(simteamstats.ballresult["Innings"]==(nthinnings+1))].value_counts(normalize=True,sort=False)
-        bowlingScoreP = simteamstats.ballresult[["Batter Score"]].loc[(simteamstats.ballresult["Bowling Team"]==bowlingteam)&(simteamstats.ballresult["Innings"]==(nthinnings+1))].value_counts(normalize=True,sort=False)
-        
-        inningsscorefallP = scoreP.add(bowlingScoreP, fill_value=0).divide(2)
+        inningsscorefallP= simteamstats.ballresult[["Batter Score"]].loc[(simteamstats.ballresult["Batting Team"]==thisinnings)&(simteamstats.ballresult["Innings"]==(nthinnings+1))].value_counts(normalize=True,sort=False).add(simteamstats.ballresult[["Batter Score"]].loc[(simteamstats.ballresult["Bowling Team"]==bowlingteam)&(simteamstats.ballresult["Innings"]==(nthinnings+1))].value_counts(normalize=True,sort=False),fill_value=0).divide(2)
 
         inningsextrasfallP=simteamstats.ballresult[["Extras"]].loc[(simteamstats.ballresult["Bowling Team"]==bowlingteam)&(simteamstats.ballresult["Innings"]==(nthinnings+1))].value_counts(normalize=True,sort=False)
 
@@ -98,23 +96,17 @@ class matchsim:
             batadv=0.5
             bowladv=0.5
 
-        scoreOversP_data = simteamstats.ballresult[["Batter Score"]].loc[(simteamstats.ballresult["Batting Team"]==thisinnings)&(simteamstats.ballresult["Ball"]>(thisover))&(simteamstats.ballresult["Ball"]<(thisover+1))&(simteamstats.ballresult["Innings"]==(nthinnings+1))]
-        bowlingScoreP_data = simteamstats.ballresult[["Batter Score"]].loc[(simteamstats.ballresult["Bowling Team"]==bowlingteam)&(simteamstats.ballresult["Innings"]==(nthinnings+1))]
+        scoreOversP = (simteamstats.ballresult[["Batter Score"]].loc[(simteamstats.ballresult["Batting Team"]==thisinnings)&(simteamstats.ballresult["Ball"]>(thisover))&(simteamstats.ballresult["Ball"]<(thisover+1))&(simteamstats.ballresult["Innings"]==(nthinnings+1))].value_counts(normalize=True,sort=False)*batadv).add((simteamstats.ballresult[["Batter Score"]].loc[(simteamstats.ballresult["Bowling Team"]==bowlingteam)&(simteamstats.ballresult["Ball"]>(thisover))&(simteamstats.ballresult["Ball"]<(thisover+1))&(simteamstats.ballresult["Innings"]==(nthinnings+1))].value_counts(normalize=True,sort=False)*bowladv),fill_value=0)    
 
-        # Calculate probability distributions (still using Pandas for aggregation due to complex indexing)
-        scoreOversP = scoreOversP_data.value_counts(normalize=True,sort=False)*batadv
-        
-        # Re-adding the second part of the original calculation structure:
-        scoreCOutsP_data = simteamstats.ballresult[["Batter Score"]].loc[(simteamstats.ballresult["Batting Team"]==thisinnings)&(simteamstats.ballresult["Current Outs"]==self.inningswickets)]
-        bowlingCOutsP_data = simteamstats.ballresult[["Batter Score"]].loc[(simteamstats.ballresult["Bowling Team"]==bowlingteam)&(simteamstats.ballresult["Current Outs"]==self.inningswickets)]
+        #scoreOversP = simteamstats.ballresult[["Batter Score"]].loc[(simteamstats.ballresult["Batting Team"]==thisinnings)&(simteamstats.ballresult["Ball"]>(thisover))&(simteamstats.ballresult["Ball"]<(thisover+1))&(simteamstats.ballresult["Innings"]==(nthinnings+1))].value_counts(normalize=True,sort=False).add(simteamstats.ballresult[["Batter Score"]].loc[(simteamstats.ballresult["Bowling Team"]==bowlingteam)&(simteamstats.ballresult["Ball"]>(thisover))&(simteamstats.ballresult["Ball"]<(thisover+1))&(simteamstats.ballresult["Innings"]==(nthinnings+1))].value_counts(normalize=True,sort=False),fill_value=0).divide(2)
 
-        scoreCOutsP = scoreCOutsP_data.value_counts(normalize=True,sort=False).add(bowlingCOutsP_data.value_counts(normalize=True,sort=False),fill_value=0).divide(2)
+        scoreCOutsP = simteamstats.ballresult[["Batter Score"]].loc[(simteamstats.ballresult["Batting Team"]==thisinnings)&(simteamstats.ballresult["Current Outs"]==self.inningswickets)].value_counts(normalize=True,sort=False).add(simteamstats.ballresult[["Batter Score"]].loc[(simteamstats.ballresult["Bowling Team"]==bowlingteam)&(simteamstats.ballresult["Current Outs"]==self.inningswickets)].value_counts(normalize=True,sort=False),fill_value=0).divide(2)
 
-        # Final combination logic
-        scoreP = scoreOversP 
-        # scoreP = scoreOversP.add(scoreCOutsP, fill_value=0).divide(2) # Keeping the original conditional structure
+        #scoreP = scoreCOutsP
+        scoreP = scoreOversP
+        #scoreP = scoreOversP.add(scoreCOutsP, fill_value=0).divide(2)
 
-        # Extras Score p-values (This part is less complex and relies on single column lookups)
+        # Extras Score p-values
         extrasP = simteamstats.ballresult[["Extras"]].loc[(simteamstats.ballresult["Bowling Team"]==bowlingteam)&(simteamstats.ballresult["Ball"]>(thisover))&(simteamstats.ballresult["Ball"]<(thisover+1))].value_counts(normalize=True,sort=False)
 
         return scoreP, extrasP
@@ -130,21 +122,15 @@ class matchsim:
             batadv=0.5
             bowladv=0.5
 
-        # Wicket fall probability from batting team (Over-based)
-        wicketfallOversP_data = simteamstats.ballresult[['Out/NotOut']].loc[(simteamstats.ballresult["Batting Team"]==thisinnings)&(simteamstats.ballresult["Ball"]>(thisover))&(simteamstats.ballresult["Ball"]<(thisover+1))&(simteamstats.ballresult["Innings"]==(nthinnings+1))]
-        bowlingP_data = simteamstats.ballresult[['Out/NotOut']].loc[(simteamstats.ballresult["Bowling Team"]==bowlingteam)&(simteamstats.ballresult["Innings"]==(nthinnings+1))]
-
-        # Calculate distributions (Using Pandas for aggregation)
-        wicketfallOversP = wicketfallOversP_data.value_counts(normalize=True,sort=False)*batadv
+        wicketfallOversP= (simteamstats.ballresult[['Out/NotOut']].loc[(simteamstats.ballresult["Batting Team"]==thisinnings)&(simteamstats.ballresult["Ball"]>(thisover))&(simteamstats.ballresult["Ball"]<(thisover+1))&(simteamstats.ballresult["Innings"]==(nthinnings+1))].value_counts(normalize=True,sort=False)*batadv).add((simteamstats.ballresult[["Out/NotOut"]].loc[(simteamstats.ballresult["Bowling Team"]==bowlingteam)&(simteamstats.ballresult["Ball"]>(thisover))&(simteamstats.ballresult["Ball"]<(thisover+1))&(simteamstats.ballresult["Innings"]==(nthinnings+1))].value_counts(normalize=True,sort=False)*bowladv),fill_value=0)
         
-        # Wicket fall probability from current outs match (Current Outs based)
-        currentOutsBattingP = simteamstats.ballresult[['Out/NotOut']].loc[(simteamstats.ballresult["Batting Team"]==thisinnings)&(simteamstats.ballresult["Current Outs"]==self.inningswickets)]
-        currentOutsBowlingP = simteamstats.ballresult[['Out/NotOut']].loc[(simteamstats.ballresult["Bowling Team"]==bowlingteam)&(simteamstats.ballresult["Current Outs"]==self.inningswickets)]
+        #wicketfallOversP= simteamstats.ballresult[['Out/NotOut']].loc[(simteamstats.ballresult["Batting Team"]==thisinnings)&(simteamstats.ballresult["Ball"]>(thisover))&(simteamstats.ballresult["Ball"]<(thisover+1))&(simteamstats.ballresult["Innings"]==(nthinnings+1))].value_counts(normalize=True,sort=False).add(simteamstats.ballresult[["Out/NotOut"]].loc[(simteamstats.ballresult["Bowling Team"]==bowlingteam)&(simteamstats.ballresult["Ball"]>(thisover))&(simteamstats.ballresult["Ball"]<(thisover+1))&(simteamstats.ballresult["Innings"]==(nthinnings+1))].value_counts(normalize=True,sort=False),fill_value=0).divide(2)
 
-        wicketfallCOutsP = currentOutsBattingP.value_counts(normalize=True,sort=False).add(currentOutsBowlingP.value_counts(normalize=True,sort=False),fill_value=0).divide(2)
+        wicketfallCOutsP = simteamstats.ballresult[['Out/NotOut']].loc[(simteamstats.ballresult["Batting Team"]==thisinnings)&(simteamstats.ballresult["Current Outs"]==self.inningswickets)].value_counts(normalize=True,sort=False).add(simteamstats.ballresult[['Out/NotOut']].loc[(simteamstats.ballresult["Bowling Team"]==bowlingteam)&(simteamstats.ballresult["Current Outs"]==self.inningswickets)].value_counts(normalize=True,sort=False),fill_value=0).divide(2)
 
-        # Final combination logic
         wicketfallP = wicketfallOversP.add(wicketfallCOutsP, fill_value=0).divide(2)
+        # wicketfallP =wicketfallOversP
+        #wicketfallP =wicketfallCOutsP
         return wicketfallP
 
     def over(self,rng,wicketfallP,scoreP, extrasP,nthinnings,statsmatchtype,thisover):
@@ -176,43 +162,34 @@ class matchsim:
         
 
     def redistributepvalues(self,scoreP):
-        # Print statement kept for debugging/logging purposes but uses standard Python list formatting if possible.
-        # If full CuPy is integrated, this logging needs to handle device synchronization.
-        
-        # Convert the Pandas Series to a NumPy array first for min calculation (as cp.min on a sparse structure might fail)
-        scoreP_np = scoreP.to_numpy()
-        lowestP = np.min(scoreP_np)
-
-        # Perform calculations using standard Python/Numpy math, which can be easily replaced by cp.* when data is fully loaded to GPU memory.
-        scoreP_modified = scoreP / (1 + lowestP)
-        
-        newPs = (1 - np.sum(scoreP_modified)) / (7 - len(scoreP))
-        
-        # Reindex using Pandas/NumPy logic for structure preservation
+        # print(f"Before Modification: {scoreP}")
+        lowestP = min(scoreP)
+        scoreP=scoreP /(1+lowestP)
+        newPs= (1-sum(scoreP))/(7-len(scoreP))
+        # print(scoreP)
         scoreP=scoreP.reindex([(0,),(1,),(2,),(3,),(4,),(5,),(6,)])
-
+        # print(scoreP)
         for eachvalue in scoreP.index:
             if pd.isna(scoreP[eachvalue]):
                 scoreP[eachvalue]=newPs
-        
-        # Return the modified Pandas Series structure
+        # print(scoreP)
+        # print(f"ScoreP Sum: {sum(scoreP)}")
         return scoreP
-
 
     def resetinningstally(self):
         self.inningsscore = 0
         self.inningswickets = 0
         self.inningsovers = 0
 
-    def mcsimulations(self,statsmatchtype,simulations,inningsorder,rain,matchscore,hometeam,endover):
+    def mcsimulations(self, statsmatchtype,simulations,inningsorder,rain,matchscore,hometeam,endover):
         # print("Sims started")
         # setup random generator object
-        rng = np.random.default_rng() # Keep standard RNG for simplicity here
-
+        rng = np.random.default_rng()
         # Set function dictionary
-        matchtypes={"T20": ld, "ODI": ld,"ODM": ld,"Test": tm}
+        matchtypes={"T20": ld.limitedovers, "ODI": ld.limitedovers,"ODM": ld.limitedovers,"Test": tm.testmatch}
+        classtypes={"T20": ld, "ODI": ld,"ODM": ld,"Test": tm}
 
-        sim=matchtypes[statsmatchtype]()
+        sim=classtypes[statsmatchtype]()
 
         sim.resultssetup()
         for thismatch in range(simulations):
@@ -234,12 +211,14 @@ class matchsim:
         matchsim.pvaluesearch(self, statsdatabase, statsfrom_date, statsto_date, statssex, statsmatchtype,statsplayerindexfile=None,statsmatchindexfile=None)
 
 
-        # multiprocessing (Warning: GPU usage needs to be managed carefully in process pools)
+
+        # multiprocessing
         if multicore==True:
             cores = os.cpu_count()
             procpool=mp.Pool(cores)
 
             simulations=int(simulations/cores)
+            inputs=None
             inputs=[]
             print(f"Sims/cpu: {simulations}")
             for x in range(cores):
@@ -257,12 +236,12 @@ class matchsim:
             self.simresults=pd.DataFrame(self.simresults)
         
         if multicore==False:
-            rng = np.random.default_rng() # Keep standard RNG for non-multicore runs
+            rng = np.random.default_rng()
 
             # Set function dictionary
-            matchtypes={"T20": ld, "ODI": ld,"ODM": ld,"Test": tm}
+            classtypes={"T20": ld, "ODI": ld,"ODM": ld,"Test": tm}
 
-            sim=matchtypes[statsmatchtype]()
+            sim=classtypes[statsmatchtype]()
             # simulation generator
             sim.resultssetup()
             for thismatch in range(simulations):
@@ -288,7 +267,7 @@ class ld(matchsim):
     def resultssetup(self):
         self.results = {"Innings 1 Team":[], "Innings 1 Wickets":[],"Innings 1 Score":[], "Innings 1 Overs":[], "Innings 2 Team":[],"Innings 2 Wickets":[], "Innings 2 Score":[], "Innings 2 Overs":[],"Winner":[]}
     def matchresultssetup(self):
-        self.matchresults = {"Innings 1 Team":[],"Innings 1 Wickets":[], "Innings 1 Score":[], "Innings 1 Overs":[],"Innings 2 Team":[],"Innings 2 Wickets":[], "Innings 2 Score":[], "Innings 2 Overs":[],"Winner":[]}
+        self.matchresults = {"Innings 1 Team":[], "Innings 1 Wickets":[],"Innings 1 Score":[], "Innings 1 Overs":[], "Innings 2 Team":[],"Innings 2 Wickets":[], "Innings 2 Score":[], "Innings 2 Overs":[],"Winner":[]}
 
     def midinningssetup(self, matchscore):
         if len(matchscore) == 1:
@@ -353,17 +332,20 @@ class ld(matchsim):
                 # Over based wicket p-values
                 wicketfallP = ld.overswicketsPs(self,nthinnings,thisinnings, bowlingteam,simteamstats,thisover,hometeam)
 
-                if len(wicketfallP)<2 or cp.sum(cp.asarray(wicketfallP))<0.99:
+                if len(wicketfallP)<2 or sum(wicketfallP)<0.99:
                     wicketfallP=inningswicketfallP
-                if len(scoreP)==0 or cp.sum(cp.asarray(scoreP))<0.99:
+                if len(scoreP)==0 or sum(scoreP)<0.99:
                     scoreP=inningsscorefallP
-                if len(extrasP)==0 or cp.sum(cp.asarray(extrasP))<0.99:
+                if len(extrasP)==0 or sum(extrasP)<0.99:
                     extrasP=inningsextrasfallP
 
                 # Fix if p-values don't have all possibilites
                 if len(scoreP)<7:
                     scoreP = ld.redistributepvalues(self, scoreP)
 
+                # print(thisinnings)
+                # print(wicketfallP)
+                # print(inningswicketfallP)
                 ld.over(self,rng,wicketfallP,scoreP, extrasP,nthinnings,statsmatchtype,thisover)
 
                 if self.inningswickets == 10 or (nthinnings == 1 and self.inningsscore > self.matchresults["Innings 1 Score"][-1]):
@@ -390,17 +372,17 @@ class ld(matchsim):
 
 class tm(matchsim):
     def __init__(self) -> None:
-        self.inningswickets = 0
         self.inningsscore = 0
+        self.inningswickets = 0
         self.inningsovers = 0
         self.results = None
         self.matchresults = None
 
     def resultssetup(self):
-        self.results={"Innings 1 Team":[],"Innings 1 Wickets":[], "Innings 1 Score":[], "Innings 1 Overs":[],"Innings 2 Team":[],"Innings 2 Wickets":[], "Innings 2 Score":[], "Innings 2 Overs":[],"Innings 3 Team":[],"Innings 3 Wickets":[], "Innings 3 Score":[],"Innings 3 Overs":[],"Innings 4 Team":[], "Innings 4 Wickets":[],"Innings 4 Score":[],"Innings 4 Overs":[],"Winner":[]}
+        self.results={"Innings 1 Team":[],"Innings 1 Wickets":[], "Innings 1 Score":[], "Innings 1 Overs":[],"Innings 2 Team":[],"Innings 2 Wickets":[], "Innings 2 Score":[],"Innings 2 Overs":[],"Innings 3 Team":[],"Innings 3 Wickets":[], "Innings 3 Score":[],"Innings 3 Overs":[],"Innings 4 Team":[], "Innings 4 Wickets":[],"Innings 4 Score":[],"Innings 4 Overs":[],"Winner":[]}
 
     def matchresultssetup(self):
-        self.matchresults={"Innings 1 Team":[],"Innings 1 Wickets":[], "Innings 1 Score":[], "Innings 1 Overs":[],"Innings 2 Team":[],"Innings 2 Wickets":[], "Innings 2 Score":[], "Innings 2 Overs":[],"Innings 3 Team":[],"Innings 3 Wickets":[], "Innings 3 Score":[],"Innings 3 Overs":[],"Innings 4 Team":[], "Innings 4 Wickets":[],"Innings 4 Score":[],"Innings 4 Overs":[],"Winner":[]}
+        self.matchresults={"Innings 1 Team":[],"Innings 1 Wickets":[], "Innings 1 Score":[], "Innings 1 Overs":[],"Innings 2 Team":[],"Innings 2 Wickets":[], "Innings 2 Score":[],"Innings 2 Overs":[],"Innings 3 Team":[],"Innings 3 Wickets":[], "Innings 3 Score":[],"Innings 3 Overs":[],"Innings 4 Team":[], "Innings 4 Wickets":[],"Innings 4 Score":[],"Innings 4 Overs":[],"Winner":[]}
 
     def midinningssetup(self, matchscore):
         if len(matchscore) == 1:
@@ -504,11 +486,11 @@ class tm(matchsim):
                 wicketfallP = tm.overswicketsPs(self,nthinnings,thisinnings, bowlingteam,simteamstats,thisover,hometeam)
 
                 # print(wicketfallP)
-                if len(wicketfallP)<2 or cp.sum(cp.asarray(wicketfallP))<0.99:
+                if len(wicketfallP)<2 or sum(wicketfallP)<0.99:
                     wicketfallP=inningswicketfallP
-                if len(scoreP)==0 or cp.sum(cp.asarray(scoreP))<0.99:
+                if len(scoreP)==0 or sum(scoreP)<0.99:
                     scoreP=inningsscorefallP
-                if len(extrasP)==0 or cp.sum(cp.asarray(extrasP))<0.99:
+                if len(extrasP)==0 or sum(extrasP)<0.99:
                     extrasP=inningsextrasfallP
 
                 # Fix if p-values don't have all possibilites
@@ -516,3 +498,52 @@ class tm(matchsim):
                     scoreP = tm.redistributepvalues(self,scoreP)
 
                 # Over generator
+                tm.over(self,rng,wicketfallP,scoreP, extrasP,nthinnings,statsmatchtype,thisover)
+
+                if self.inningswickets==10 or (nthinnings == 3 and self.inningsscore > (self.matchresults["Innings 1 Score"][-1]+self.matchresults["Innings 3 Score"][-1]-self.matchresults["Innings 2 Score"][-1])) or (nthinnings==2 and (((self.inningsscore+self.matchresults["Innings 1 Score"][-1]-self.matchresults["Innings 2 Score"][-1])/(450-matchover))>4)):
+                    break
+
+                thisover +=1
+                matchover +=1
+
+                # rain rng
+                if rain:
+                    if rainaffected=="rain":
+                        rain=False
+                        rainaffected="no_rain"
+                        overslost = rng.integers(low=15, high=60)
+                        matchover+=overslost
+            
+            #print(thisover)
+
+            # Record innings results
+            if self.inningsovers==0:
+                self.inningsovers= thisover
+            self.matchresults[f"Innings {nthinnings+1} Team"].append(thisinnings)
+            self.matchresults[f"Innings {nthinnings+1} Wickets"].append(self.inningswickets)
+            self.matchresults[f"Innings {nthinnings+1} Score"].append(self.inningsscore)
+            self.matchresults[f"Innings {nthinnings+1} Overs"].append(self.inningsovers)
+            tm.resetinningstally(self)
+        
+        # print(f"Overs left: {450-matchover}")
+
+        # Record match winners
+        if (self.matchresults["Innings 1 Score"][-1]+self.matchresults["Innings 3 Score"][-1])>(self.matchresults["Innings 2 Score"][-1]+self.matchresults["Innings 4 Score"][-1]) and (self.matchresults["Innings 4 Wickets"][-1]<10):
+                    self.matchresults["Winner"].append("Draw")
+        if (self.matchresults["Innings 1 Score"][-1]+self.matchresults["Innings 3 Score"][-1])>(self.matchresults["Innings 2 Score"][-1]+self.matchresults["Innings 4 Score"][-1]) and (self.matchresults["Innings 4 Wickets"][-1]==10):
+            self.matchresults["Winner"].append(self.matchresults["Innings 1 Team"][-1])
+        if (self.matchresults["Innings 1 Score"][-1]+self.matchresults["Innings 3 Score"][-1])<(self.matchresults["Innings 2 Score"][-1]+self.matchresults["Innings 4 Score"][-1]):
+            self.matchresults["Winner"].append(self.matchresults["Innings 2 Team"][-1])
+        if (self.matchresults["Innings 1 Score"][-1]+self.matchresults["Innings 3 Score"][-1])==(self.matchresults["Innings 2 Score"][-1]+self.matchresults["Innings 4 Score"][-1]):
+            self.matchresults["Winner"].append("Tie")
+
+        # Record match results in return value
+        for eachresult in self.results:
+            self.results[eachresult].extend(self.matchresults[eachresult])
+
+
+
+
+
+
+        

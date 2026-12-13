@@ -1,1 +1,1 @@
-from cricketstats import (cricketstats, mpmatchsim, playerindexing,playersim,statsprocessor)
+from cricketstats import (cricketstats, mpmatchsim, playerindexing,playersim,statsprocessor,mpmatchsim_gpu)

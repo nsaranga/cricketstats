@@ -108,6 +108,8 @@ def _sim_innings(wicketP, scoreP, extrasP, wicketP_fb, scoreP_fb, extrasP_fb,
     for over in range(max_overs):
         if wkts >= 10:
             break
+        if target >= 0 and score >= target:      # chase already won -> stop innings
+            break
 
         # Gather this over's rows once (they are constant within the over).
         wr = wicketP[over, innings, bat, bowl]
@@ -235,7 +237,9 @@ class NumbaMatchSimulator:
         id_a = int(self.team_ids[team_a])
         id_b = int(self.team_ids[team_b])
         if seed is None:
-            seed = 0
+            # Non-deterministic default so repeated calls give different results
+            # (mirrors the GPU engine, which only seeds when a seed is passed).
+            seed = int(np.random.default_rng().integers(0, 2**63))
 
         s1, w1, o1, s2, w2, o2, a_bf = _simulate_all(
             self.wicketP, self.scoreP, self.extrasP,

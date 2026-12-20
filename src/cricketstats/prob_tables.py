@@ -7,7 +7,7 @@ data once, so that per-ball sampling during simulation is a cheap tensor
 gather instead of repeated pandas `.loc` + `value_counts` calls.
 
 Tables produced (all on GPU via CuPy):
-    wicketP[over][bat_team][bowl_team] -> [Out, NotOut] probabilities
+    wicketP[over][bat_team][bowl_team] -> [NotOut, Out] probabilities
     scoreP [over][bat_team][bowl_team] -> [0..6 runs] probabilities
     extrasP[over][bowl_team]          -> [0..5 extras] probabilities
 
@@ -45,7 +45,7 @@ class ProbTableBuilder:
                 )
 
         # Encoded arrays (populated by extract())
-        self.ball = None
+        self.over = None
         self.innings = None
         self.bat_id = None
         self.bowl_id = None
@@ -73,11 +73,11 @@ class ProbTableBuilder:
         ballresult : pandas.DataFrame
             The `simteamstats.ballresult` DataFrame produced by
             `cricketstats.search().stats(...)`. Must contain the columns:
-                Batting Team, Bowling Team, Innings, Ball,
+                Batting Team, Bowling Team, Innings, Innings Over,
                 Batter Score, Extras, Out/NotOut
         """
         required = [
-            "Batting Team", "Bowling Team", "Innings", "Ball",
+            "Batting Team", "Bowling Team", "Innings", "Innings Over",
             "Batter Score", "Extras", "Out/NotOut",
         ]
         missing = [c for c in required if c not in ballresult.columns]
@@ -96,8 +96,12 @@ class ProbTableBuilder:
         self.bat_id  = ballresult["Batting Team"].map(self.team_ids).to_numpy().astype(np.int32)
         self.bowl_id = ballresult["Bowling Team"].map(self.team_ids).to_numpy().astype(np.int32)
 
-        # Numeric columns (cast to compact dtypes for GPU transfer efficiency)
-        self.ball    = ballresult["Ball"].to_numpy().astype(np.float32)
+        # Over index for each delivery. The "Innings Over" column produced by
+        # cricketstats.py is 1-based (int(math.ceil(over.ball))), so shift it to
+        # a 0-based over number to match the simulator's `for over in range(...)`
+        # table indexing. NOTE: the raw "Ball" column is a cumulative ball count
+        # within the innings, *not* an over number, and must not be used here.
+        self.over    = (ballresult["Innings Over"].to_numpy().astype(np.int64) - 1).astype(np.int32)
         self.innings = ballresult["Innings"].to_numpy().astype(np.int32)
         self.score   = ballresult["Batter Score"].to_numpy().astype(np.int32)
         self.extras  = ballresult["Extras"].to_numpy().astype(np.int32)
@@ -125,7 +129,7 @@ class ProbTableBuilder:
             print(f"[prob_tables] Dropped {n_drop} rows with unknown Out/NotOut values.")
             self.bat_id   = self.bat_id[valid]
             self.bowl_id  = self.bowl_id[valid]
-            self.ball     = self.ball[valid]
+            self.over     = self.over[valid]
             self.innings  = self.innings[valid]
             self.score    = self.score[valid]
             self.extras   = self.extras[valid]
@@ -133,7 +137,7 @@ class ProbTableBuilder:
 
         # Move to GPU if available
         if self.cp is not None:
-            for attr in ("ball", "innings", "bat_id", "bowl_id",
+            for attr in ("over", "innings", "bat_id", "bowl_id",
                          "out_enc", "score", "extras"):
                 setattr(self, attr, self.cp.asarray(getattr(self, attr)))
 
@@ -174,7 +178,7 @@ class ProbTableBuilder:
         cp = self.cp if self.cp is not None else np
 
         n_teams = len(self.id_teams)
-        over_i   = self.ball.astype(cp.int32)
+        over_i   = self.over   # 0-based over number (extract() shifted "Innings Over")
         innings  = self.innings
         bat      = self.bat_id
         bowl     = self.bowl_id
@@ -231,34 +235,6 @@ class ProbTableBuilder:
         # Avoid divide-by-zero: where sum==0 leave row as-is (all zeros).
         safe = cp.where(sums > 0, sums, 1.0)
         table /= safe
-
-    def redistribute(self, probs):
-        """Port of `matchsim.redistributepvalues` to GPU tensors.
-
-        Fills missing/zero bins with uniform mass so the distribution is valid
-        for sampling. Mirrors the CPU logic: scale existing probabilities by
-        1/(1+min_p), then distribute remaining mass uniformly across empty bins.
-        """
-        cp = self.cp if self.cp is not None else np
-        probs = probs.astype(cp.float32)
-
-        # Identify missing/zero entries (treat as "needs redistribution")
-        missing = (probs == 0) | cp.isnan(probs)
-        n_missing = int(cp.sum(missing).item()) if hasattr(cp, 'sum') else int(np.sum(missing))
-        if n_missing == 0:
-            return probs
-
-        # Scale existing probabilities down slightly to free up mass
-        lowest_p = float(cp.min(probs[~missing]).item()) if (~missing).any() else 0.0
-        scale = 1.0 / (1.0 + max(lowest_p, 1e-8))
-        probs *= scale
-
-        # Distribute remaining mass uniformly across missing bins
-        current_sum = float(cp.sum(probs).item())
-        new_ps = (1.0 - current_sum) / n_missing
-        probs[missing] = new_ps
-
-        return probs
 
     def to_cpu(self):
         """Return NumPy copies of the tables for inspection or CPU sampling."""

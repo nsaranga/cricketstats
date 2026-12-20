@@ -28,8 +28,18 @@ The public API mirrors ``GPUMatchSimulator``::
                            team_a="Australia", team_b="India")
 """
 
+import os
+import sys
+
 import numpy as np
 import pandas as pd
+
+# Make sibling modules (prob_tables, gpu_matchsim, run_gpu_sim) importable
+# when this file is imported directly from a Jupyter notebook or script,
+# regardless of the current working directory.
+_HERE = os.path.dirname(os.path.abspath(__file__))
+if _HERE not in sys.path:
+    sys.path.insert(0, _HERE)
 
 try:
     from numba import njit, prange
@@ -204,11 +214,13 @@ class NumbaMatchSimulator:
     """
 
     def __init__(self, wicketP, scoreP, extrasP, team_ids, id_teams,
-                 overs_map=None, innings_values=(0, 1)):
+                 overs_map=None, innings_values=(1, 2)):
         # Ensure C-contiguous float arrays so Numba sees a single concrete type.
-        self.wicketP = np.ascontiguousarray(wicketP, dtype=np.float32)
-        self.scoreP = np.ascontiguousarray(scoreP, dtype=np.float32)
-        self.extrasP = np.ascontiguousarray(extrasP, dtype=np.float32)
+        # Tables may come from a NumPy or CuPy builder; CuPy arrays are pulled
+        # back to the host so the same tables can drive either engine.
+        self.wicketP = self._to_numpy(wicketP)
+        self.scoreP = self._to_numpy(scoreP)
+        self.extrasP = self._to_numpy(extrasP)
 
         self.team_ids = team_ids
         self.id_teams = id_teams
@@ -220,6 +232,17 @@ class NumbaMatchSimulator:
         self.wicketP_fb = self._normalise(self.wicketP.sum(axis=0))   # (n_innings, n_teams, n_teams, K)
         self.scoreP_fb = self._normalise(self.scoreP.sum(axis=0))     # (n_innings, n_teams, n_teams, K)
         self.extrasP_fb = self._normalise(self.extrasP.sum(axis=0))   # (n_innings, n_teams, K)
+
+    @staticmethod
+    def _to_numpy(t):
+        """Return ``t`` as a C-contiguous float32 NumPy array.
+
+        Accepts NumPy or CuPy arrays (CuPy arrays are fetched with ``.get()``),
+        so tables built on the GPU can drive this CPU engine directly.
+        """
+        if hasattr(t, "get"):              # CuPy array
+            t = t.get()
+        return np.ascontiguousarray(t, dtype=np.float32)
 
     @staticmethod
     def _normalise(t):

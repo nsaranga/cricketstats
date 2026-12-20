@@ -1,12 +1,13 @@
 """
-CLI entry point for the GPU Monte Carlo cricket match simulator.
+Entry point for the Monte Carlo cricket match simulator (GPU or Numba/CPU).
 
 Loads historical ball-level data via ``cricketstats.search(...).stats(...)``
 (the same source used by the CPU simulator), builds conditional probability
-tables with ``prob_tables.ProbTableBuilder``, then runs a batched GPU
-simulation with ``gpu_matchsim.GPUMatchSimulator``.
+tables with ``prob_tables.ProbTableBuilder``, then runs a batched simulation
+with ``gpu_matchsim.GPUMatchSimulator`` (CuPy/ROCm) or
+``numba_matchsim.NumbaMatchSimulator`` (Numba, threaded CPU).
 
-Example::
+Command line::
 
     python run_gpu_sim.py \
         --teams "Australia" "India" \
@@ -15,23 +16,42 @@ Example::
         --simulations 100000 \
         --database /path/to/cricsheet.zip
 
+Jupyter notebook (same functions, callable directly)::
+
+    from run_gpu_sim import simulate
+    results = simulate(teams=["Australia", "India"], matchtype="T20",
+                      n_sims=100_000, database="/path/to/all_json")
+
+    # or step by step:
+    from run_gpu_sim import load_ballresult, make_simulator
+    ballresult = load_ballresult(["Australia", "India"], database="...")
+    sim, device = make_simulator(ballresult, use_gpu=False)   # Numba engine
+    results = sim.simulate(n_sims=100_000, matchtype="T20",
+                           team_a="Australia", team_b="India")
+
 Output: a results DataFrame (printed summary + optional CSV export).
 """
 
 import argparse
-import importlib.util
 import os
 import sys
+from datetime import date
 
-# Make sibling modules (prob_tables, gpu_matchsim) importable when run as a script.
+# Make sibling modules (prob_tables, gpu_matchsim, numba_matchsim) importable
+# when this module is imported from anywhere (script, notebook, other cwd).
 _HERE = os.path.dirname(os.path.abspath(__file__))
-sys.path.insert(0, _HERE)
+if _HERE not in sys.path:
+    sys.path.insert(0, _HERE)
 
 from prob_tables import ProbTableBuilder        # noqa: E402
 from gpu_matchsim import GPUMatchSimulator      # noqa: E402
 
+# Environment variable consulted when no database path is given explicitly
+# (handy in notebooks: export CRICKETSTATS_DATABASE=/path/to/all_json).
+DATABASE_ENV_VAR = "CRICKETSTATS_DATABASE"
 
-def _load_cricketstats():
+
+def load_cricketstats():
     """Return the ``cricketstats.cricketstats`` module (which has ``.search``).
 
     The package directory and its main module share the name ``cricketstats``,
@@ -61,9 +81,20 @@ def _load_cricketstats():
     return cs_mod
 
 
-def parse_date(s):
-    """Parse YYYY-MM-DD into a (year, month, day) tuple used by cricketstats."""
-    y, m, d = s.split("-")
+# Backwards-compatible private alias.
+_load_cricketstats = load_cricketstats
+
+
+def parse_date(value):
+    """Parse a date into the (year, month, day) tuple used by cricketstats.
+
+    Accepts either a ``"YYYY-MM-DD"`` string or an already-split
+    ``(year, month, day)`` tuple/list.
+    """
+    if isinstance(value, (tuple, list)):
+        y, m, d = value
+        return int(y), int(m), int(d)
+    y, m, d = str(value).split("-")
     return int(y), int(m), int(d)
 
 
@@ -73,6 +104,74 @@ _SEX_MAP = {"men": "male", "women": "female", "male": "male", "female": "female"
 def normalize_sex(sex):
     """Map friendly names (men/women) to the raw gender values in the data."""
     return [_SEX_MAP.get(s, s) for s in sex]
+
+
+def _resolve_database(database):
+    """Resolve the cricsheet database path (argument, else environment variable)."""
+    if database is not None:
+        return database
+    env = os.environ.get(DATABASE_ENV_VAR)
+    if env:
+        return env
+    raise ValueError(
+        f"No cricsheet database given. Pass database=<path> (a .zip or folder) "
+        f"or set the {DATABASE_ENV_VAR} environment variable."
+    )
+
+
+def load_ballresult(teams, matchtype="T20", from_date=None, to_date=None,
+                    database=None, sex=("men",), matchindexfile=None,
+                    playerindexfile=None):
+    """Load historical ball-level data for two teams via ``cricketstats``.
+
+    Parameters
+    ----------
+    teams : list of str
+        The two team names to filter on, e.g. ``["Australia", "India"]``.
+    matchtype : str
+        ``"T20"``, ``"ODI"`` or ``"ODM"``.
+    from_date, to_date : str or tuple, optional
+        ``"YYYY-MM-DD"`` strings or ``(year, month, day)`` tuples. Default to
+        2000-01-01 through today.
+    database : str, optional
+        Path to the cricsheet .zip or folder. Falls back to the
+        ``CRICKETSTATS_DATABASE`` environment variable.
+    sex : list of str
+        ``"men"``/``"women"`` (or raw ``"male"``/``"female"``).
+    matchindexfile : str, optional
+        Directory holding ``matchindex.json`` (default: the package directory).
+        Passed through to ``cricketstats.search().stats()``.
+    playerindexfile : str, optional
+        Path to ``playerindex.json`` (default: the package directory).
+        Passed through to ``cricketstats.search().stats()``.
+
+    Returns
+    -------
+    pandas.DataFrame or None
+        The ``search.ballresult`` frame (None if no matches matched).
+    """
+    teams = list(teams)
+    if len(teams) != 2:
+        raise ValueError(f"Exactly two teams are required, got {teams}")
+    if from_date is None:
+        from_date = (2000, 1, 1)
+    if to_date is None:
+        to_date = (date.today().year, date.today().month, date.today().day)
+
+    cs = load_cricketstats()
+    search = cs.search(teams=teams)
+    search.stats(
+        database=_resolve_database(database),
+        from_date=parse_date(from_date),
+        to_date=parse_date(to_date),
+        matchtype=[matchtype],
+        betweenovers=[], innings=[], sex=normalize_sex(sex),
+        playersteams=[], oppositionbatters=[], oppositionbowlers=[],
+        oppositionteams=[], venue=[], event=[], matchresult=[], superover=None,
+        battingposition=[], bowlingposition=[], fielders=[], sumstats=False,
+        playerindexfile=playerindexfile, matchindexfile=matchindexfile,
+    )
+    return search.ballresult
 
 
 def _gpu_cleanup():
@@ -92,21 +191,32 @@ def _gpu_cleanup():
         pass
 
 
-def _build_and_simulate(ballresult, args, use_gpu=True):
-    """Build conditional probability tables and run the Monte Carlo simulation.
+def make_simulator(ballresult, use_gpu=True):
+    """Build conditional probability tables and instantiate the chosen engine.
 
-    Returns a results DataFrame. Raises on failure so the caller can fall back.
+    Parameters
+    ----------
+    ballresult : pandas.DataFrame
+        Ball-level data (from ``load_ballresult``).
+    use_gpu : bool
+        True for the CuPy/ROCm GPU engine, False for the Numba CPU engine.
+
+    Returns
+    -------
+    (simulator, device_label) : tuple
+        ``sim`` has a ``.simulate(n_sims, matchtype, team_a, team_b, seed)``
+        method returning the results DataFrame.
     """
     builder = ProbTableBuilder(use_gpu=use_gpu)
     builder.extract(ballresult)
-    wicketP, scoreP, extrasP = builder.build_tables()
+    builder.build_tables()
     if use_gpu:
         builder.summary()
 
     # Pick the engine: GPU (CuPy/ROCm) or CPU (Numba). Both consume the same tables.
     if use_gpu:
         sim = GPUMatchSimulator(
-            wicketP, scoreP, extrasP,
+            builder.wicketP, builder.scoreP, builder.extrasP,
             team_ids=builder.team_ids, id_teams=builder.id_teams, use_gpu=True,
             innings_values=builder.innings_values,
         )
@@ -114,17 +224,74 @@ def _build_and_simulate(ballresult, args, use_gpu=True):
     else:
         from numba_matchsim import NumbaMatchSimulator   # lazy: only needed on CPU
         sim = NumbaMatchSimulator(
-            wicketP, scoreP, extrasP,
+            builder.wicketP, builder.scoreP, builder.extrasP,
             team_ids=builder.team_ids, id_teams=builder.id_teams,
             innings_values=builder.innings_values,
         )
         device = "CPU (Numba)"
 
-    print(f"[run_gpu_sim] Simulating {args.simulations} matches on {device} ...")
-    return sim.simulate(
-        n_sims=args.simulations, matchtype=args.matchtype,
-        team_a=args.teams[0], team_b=args.teams[1], seed=args.seed,
-    )
+    return sim, device
+
+
+def simulate(ballresult=None, teams=None, matchtype="T20", n_sims=10_000,
+             seed=None, use_gpu=True, from_date=None, to_date=None,
+             database=None, sex=("men",)):
+    """Run the Monte Carlo simulation end-to-end. Notebook-friendly one-call API.
+
+    If ``ballresult`` is not supplied it is loaded first (``teams`` is then
+    required). Falls back to the Numba/CPU engine automatically if the GPU
+    engine fails to build or run.
+
+    Returns a pandas DataFrame matching the ``simresults`` schema:
+    Innings 1/2 Team/Wickets/Score/Overs plus Winner.
+    """
+    if ballresult is None:
+        if teams is None:
+            raise ValueError("Provide either ballresult or teams.")
+        print(f"[run_gpu_sim] Loading stats for {list(teams)} ({matchtype}) ...")
+        ballresult = load_ballresult(
+            teams, matchtype=matchtype, from_date=from_date, to_date=to_date,
+            database=database, sex=sex,
+        )
+        if ballresult is None or len(ballresult) == 0:
+            raise ValueError("No ball-level data found. Check teams/dates/database.")
+
+    team_a, team_b = (list(teams) if teams is not None else
+                      (list(dict.fromkeys(
+                          list(ballresult["Batting Team"].unique()) +
+                          list(ballresult["Bowling Team"].unique())))[:2]))
+
+    try:
+        sim, device = make_simulator(ballresult, use_gpu=use_gpu)
+    except Exception as e:
+        if use_gpu:
+            print(f"\n[run_gpu_sim] GPU build/sim failed ({type(e).__name__}: {str(e)[:200]}).")
+            print("[run_gpu_sim] Falling back to NumPy (CPU) ...")
+            sim, device = make_simulator(ballresult, use_gpu=False)
+        else:
+            raise
+
+    print(f"[run_gpu_sim] Simulating {n_sims} matches on {device} ...")
+    return sim.simulate(n_sims=n_sims, matchtype=matchtype,
+                        team_a=team_a, team_b=team_b, seed=seed)
+
+
+def print_summary(results, teams=None):
+    """Print the win-rate and mean-score summary for a results DataFrame."""
+    print("\n=== Win-rate summary ===")
+    wins = results["Winner"].value_counts()
+    total = len(results)
+    if teams is None:
+        teams = [t for t in wins.index if t != "Tie"]
+    for team in teams:
+        if team in wins.index:
+            print(f"  {team}: {wins[team]} ({100 * wins[team] / total:.2f}%)")
+    if "Tie" in wins.index:
+        print(f"  Tie:   {wins['Tie']} ({100 * wins['Tie'] / total:.2f}%)")
+
+    avg = results.groupby("Winner")[["Innings 1 Score", "Innings 2 Score"]].mean().round()
+    print("\n=== Mean scores by winner ===")
+    print(avg.to_string())
 
 
 def main():
@@ -143,61 +310,37 @@ def main():
     parser.add_argument("--output", default=None, help="Optional CSV output path.")
     args = parser.parse_args()
 
+    teams = list(args.teams)
+
     # 1. Load historical ball-level data for the two teams.
-    print(f"[run_gpu_sim] Loading stats for {args.teams} ({args.matchtype}) ...")
-    cs = _load_cricketstats()
-    search = cs.search(teams=args.teams)
-    search.stats(
-        database=args.database,
-        from_date=parse_date(args.from_date),
-        to_date=parse_date(args.to_date),
-        matchtype=[args.matchtype],
-        betweenovers=[], innings=[], sex=normalize_sex(args.sex),
-        playersteams=[], oppositionbatters=[], oppositionbowlers=[],
-        oppositionteams=[], venue=[], event=[], matchresult=[], superover=None,
-        battingposition=[], bowlingposition=[], fielders=[], sumstats=False,
+    print(f"[run_gpu_sim] Loading stats for {teams} ({args.matchtype}) ...")
+    ballresult = load_ballresult(
+        teams, matchtype=args.matchtype, from_date=args.from_date,
+        to_date=args.to_date, database=args.database, sex=args.sex,
     )
 
-    ballresult = search.ballresult
     if ballresult is None or len(ballresult) == 0:
         print("[run_gpu_sim] No ball-level data found. Check teams/dates/database.")
         return
 
     # 2-3. Build tables + simulate; auto-fall back to CPU if GPU fails.
-    use_gpu = not args.cpu
-    final_use_gpu = False
-    try:
-        results = _build_and_simulate(ballresult, args, use_gpu=use_gpu)
-        final_use_gpu = use_gpu
-    except Exception as e:
-        if use_gpu:
-            print(f"\n[run_gpu_sim] GPU build/sim failed ({type(e).__name__}: {str(e)[:200]}).")
-            print("[run_gpu_sim] Falling back to NumPy (CPU) ...")
-            results = _build_and_simulate(ballresult, args, use_gpu=False)
-        else:
-            raise
+    results = simulate(
+        ballresult=ballresult, teams=teams, matchtype=args.matchtype,
+        n_sims=args.simulations, seed=args.seed, use_gpu=not args.cpu,
+    )
 
     # 4. Summary + optional export.
-    print("\n=== Win-rate summary ===")
-    wins = results["Winner"].value_counts()
-    total = len(results)
-    for team in args.teams:
-        if team in wins.index:
-            print(f"  {team}: {wins[team]} ({100 * wins[team] / total:.2f}%)")
-    if "Tie" in wins.index:
-        print(f"  Tie:   {wins['Tie']} ({100 * wins['Tie'] / total:.2f}%)")
-
-    avg = results.groupby("Winner")[["Innings 1 Score", "Innings 2 Score"]].mean().round()
-    print("\n=== Mean scores by winner ===")
-    print(avg.to_string())
+    print_summary(results, teams=teams)
 
     if args.output:
         results.to_csv(args.output, index=False)
         print(f"\n[run_gpu_sim] Results written to {args.output}")
 
     # Release GPU resources cleanly before exit (avoids ROCm signal-leak warning).
-    if final_use_gpu:
-        _gpu_cleanup()
+    # Always called: it is a safe no-op when CuPy is unavailable, and it also
+    # frees any GPU memory allocated before a mid-run failure forced the CPU
+    # fallback (which is exactly the leak case this cleanup exists to prevent).
+    _gpu_cleanup()
 
 
 if __name__ == "__main__":

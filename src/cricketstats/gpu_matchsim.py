@@ -31,8 +31,18 @@ Usage::
                            team_a="Australia", team_b="India")
 """
 
+import os
+import sys
+
 import numpy as np
 import pandas as pd
+
+# Make sibling modules (prob_tables, numba_matchsim, run_gpu_sim) importable
+# when this file is imported directly from a Jupyter notebook or script,
+# regardless of the current working directory.
+_HERE = os.path.dirname(os.path.abspath(__file__))
+if _HERE not in sys.path:
+    sys.path.insert(0, _HERE)
 
 
 def _get_backend(use_gpu=True):
@@ -66,26 +76,51 @@ class GPUMatchSimulator:
         ``matchtype -> max overs`` (default T20=20, ODI/ODM=50, Test=90).
     use_gpu : bool
         Use CuPy when available; otherwise fall back to NumPy.
+
+    Notes
+    -----
+    The probability tables may be NumPy or CuPy arrays: they are moved to the
+    active backend (``use_gpu``) on construction, so the same tables can drive
+    either this engine or ``numba_matchsim.NumbaMatchSimulator``.
     """
 
     def __init__(self, wicketP, scoreP, extrasP, team_ids, id_teams,
-                 overs_map=None, use_gpu=True, innings_values=(0, 1)):
+                 overs_map=None, use_gpu=True, innings_values=(1, 2)):
         self.cp = _get_backend(use_gpu)
-        self.wicketP = wicketP
-        self.scoreP = scoreP
-        self.extrasP = extrasP
+        # Move tables onto the active backend so the engine works whether the
+        # tables were built with NumPy or CuPy (notebook users mix and match).
+        self.wicketP = self._to_device(wicketP)
+        self.scoreP = self._to_device(scoreP)
+        self.extrasP = self._to_device(extrasP)
         self.team_ids = team_ids
         self.id_teams = id_teams
         self.n_teams = len(id_teams)
         # Table rows are indexed by the raw innings values present in the data.
-        # The cricsheet format is 1-based ([1, 2], ...), so default to (0, 1)
-        # only when the caller has not supplied the actual values.
+        # The cricsheet format is 1-based ([1, 2], ...), so the default here
+        # matches that convention; pass builder.innings_values explicitly when
+        # the data may use different innings labels.
         self.innings_values = list(innings_values)
 
         self.overs_map = overs_map or {"T20": 20, "ODI": 50, "ODM": 50, "Test": 90}
 
         # Precompute fallback tables for sparse/empty matchup rows.
         self._build_fallbacks()
+
+    # ------------------------------------------------------------------
+    # Device handling
+    # ------------------------------------------------------------------
+    def _to_device(self, t):
+        """Return ``t`` as an array on the active backend (CuPy or NumPy).
+
+        Accepts NumPy or CuPy arrays transparently: a CuPy array handed to a
+        NumPy-only build is pulled back with ``.get()``, and NumPy tables are
+        uploaded with ``cp.asarray`` when the CuPy backend is active.
+        """
+        if self.cp is np:
+            if hasattr(t, "get"):          # CuPy array, NumPy backend
+                t = t.get()
+            return np.asarray(t)
+        return self.cp.asarray(t)          # no-op copy-free pass-through for CuPy
 
     # ------------------------------------------------------------------
     # Fallback tables (for matchups with no historical data)

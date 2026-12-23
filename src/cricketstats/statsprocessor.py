@@ -19,6 +19,10 @@ along with this program.  If not, see <https://www.gnu.org/licenses/>.
 # Stats Processor functions
 
 def ratio(stat1, stat2, multiplier=None):
+    """Return ``stat1 / stat2`` rounded to 2 decimals, or None when ``stat2`` is 0.
+
+    ``multiplier``, when given, scales the ratio (e.g. 100 for a percentage).
+    """
     stat = None
     if multiplier and stat2 != 0:
         stat = round(((stat1 / stat2) * multiplier), 2)
@@ -27,6 +31,12 @@ def ratio(stat1, stat2, multiplier=None):
     return stat
 
 def firstboundary(shotlist):
+    """Return the 1-based ball number of the first boundary in ``shotlist``.
+
+    ``shotlist`` is the per-ball runs list for an innings or period; the
+    earlier of the first four and first six is returned, or None if the list
+    contains no boundary.
+    """
     four = None
     six = None
     if 4 in shotlist:
@@ -46,6 +56,11 @@ def firstboundary(shotlist):
         return None
 
 def dotballseries(balllist):
+    """Return the lengths of consecutive dot-ball (0-run) runs in ``balllist``.
+
+    ``balllist`` is the per-ball runs list for a player's innings; the result
+    has one entry per completed run of consecutive 0-run deliveries.
+    """
     dotballs = []
     dotballlist = []
     dotballseries = []

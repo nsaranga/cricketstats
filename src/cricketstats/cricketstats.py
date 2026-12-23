@@ -26,14 +26,23 @@ import numpy as np
 import math
 from cricketstats import statsprocessor
 
-# TODO write script for scraping haw eye data from bcci widget
-# TODO make option to sum players/teams stats better. Insert "all players earlier in result"?
-# TODO when do allteams/allplayers I should add all players/teams at beginning of match not check at each ball. this counts less for palyers for some reasons
-# TODO show stats by season in IPL, battign avg by year
-# TODO simplify data collection function. Everything should be taken from the matchtally dictionaries. this would make thinks slow because I would have ot loop through match tally again. this would almost have to be done at ballresult looping stage.
-# the structure is 1 look to collect, 1 loop to analyse and write it.
 
 class search:
+    """Collect team and player statistics from cricsheet.org match JSON files.
+
+    Filters matches by player or team name (or by every player/team appearing
+    in the data) and, for each matching match, records ball-by-ball,
+    innings-level and aggregate statistics. After :meth:`stats` has run the
+    results are available as:
+
+    ``self.result``
+        Aggregate per-player / per-team statistics (one row per player/team).
+    ``self.inningsresult``
+        One row per innings batted.
+    ``self.ballresult``
+        One row per delivery.
+    """
+
     def __init__(self, players=None, teams=None, allplayers=False, allteams=False) -> None:
         self.players = players
         self.teams = teams
@@ -930,8 +939,6 @@ class search:
             
             
             if eachplayer in self.result and self.playermatchtally[nthinnings][eachplayer]["batinningscount"] == True:
-                # print(eachplayer)
-                # print(self.playermatchtally[nthinnings][eachplayer])
                 # record playersinningsresult
                 for eachteam in matchinfo["teams"]:
                     if eachteam != inningsteam:
@@ -997,9 +1004,6 @@ class search:
                 if eachplayer not in tempplayerindex.keys():
                     self.inningsresult["Batter Type"].append(None)
                 
-                # print(self.inningsresult["InningsID"][0])
-                # print(eachplayer)
-                # print(self.playermatchtally[nthinnings][eachplayer]["teaminningsballs"])
                 self.inningsresult['Start Over'].append(int(min(self.playermatchtally[nthinnings][eachplayer]["teaminningsballs"]))+1)
 
 
@@ -1978,10 +1982,6 @@ class search:
             self.inningsresult["Chase"].append(None)
             self.inningsresult["Defence"].append(None)
 
-        # print("Inn", len(self.inningsresult["Innings"]))
-        # print(nthinnings +1)
-        # print("Def", len(self.inningsresult["Defended Score"]))
-        # print("Cha", len(self.inningsresult["Chased Score"]))
 
     # Calculate and record stats derived from basic stats
     def derivedstats(self):
@@ -2027,7 +2027,6 @@ class search:
                     self.result[eachteam]["Runsgiven Rate MeanAD"] = round((self.inningsresult.loc[self.inningsresult["Bowling Team"]==eachteam,"Run Rate"] - self.inningsresult.loc[self.inningsresult["Bowling Team"]==eachteam,"Run Rate"].mean()).abs().mean(), 2)
 
                 
-                # fix this 
                 if self.result[eachteam]["dotballseries"]:
                     self.result[eachteam]["Avg Consecutive Dot Balls"] = round(np.mean(self.result[eachteam]["dotballseries"]),2)
 
@@ -2036,7 +2035,6 @@ class search:
     # derived stats vectorised
     def vectorderivedstats(self):
         
-        # Test self result with team, and see if errors comeup               
         self.result["Win %"] = round((self.result["Won"] / self.result["Games"])*100,1)
 
         self.result["Runs/Ball"] = round(self.result["Runs"]/self.result["Balls Faced"],1)
@@ -2310,15 +2308,58 @@ class search:
             self.result[eachteam]["Net Boundary %"] = self.result[eachteam]["Boundary %"] - self.result[eachteam]["Boundary Given %"]
 
     def cleanup(self):
-        # for eachdict in self.result:
-        #     removestats = ["firstboundary", "totalstos", "totalstosopp", "totalstosgiven", "totalstosgivenopp","dotballseries","inningstally"]
-        #     for eachstat in removestats:
-        #         if eachstat in self.result[eachdict]: 
-        #             self.result[eachdict].pop(eachstat)
         self.result.drop(["firstboundary", "totalstos", "totalstosopp", "totalstosgiven", "totalstosgivenopp","dotballseries"],axis=1,inplace=True)
 
-    # This is the main function to be applied to search object.
     def stats(self,database, from_date, to_date, matchtype, betweenovers=None, innings=None, sex=None, playersteams=None, teammates=None, oppositionbatters=None, oppositionbowlers = None, oppositionteams=None, venue=None, event=None, teamtype=None, matchresult=None, superover=None, battingposition=None, bowlingposition=None, fielders=None, toss=None, tossdecision=None, sumstats=False, playerindexfile=None,matchindexfile=None):
+        """Process every cricsheet match matching the filters and fill in the result frames.
+
+        The match index (``matchindex.json``) locates the match files for the
+        requested match types; each match JSON is then parsed and filtered by
+        the arguments below. Matches that pass the filters contribute to
+        ``self.result``, ``self.inningsresult`` and ``self.ballresult``.
+
+        Parameters
+        ----------
+        database : str
+            Path to a folder or zip archive of cricsheet match JSON files.
+        from_date, to_date : tuple
+            ``(year, month, day)`` inclusive bounds for match dates.
+        matchtype : list of str
+            Raw cricsheet match-type keys to include, e.g. ``["T20", "IT20"]``.
+        betweenovers : list of int, optional
+            Only include deliveries bowled in these over numbers.
+        innings : list of int, optional
+            Only include these (1-based) innings of each match.
+        sex : list of str, optional
+            Only include matches of these genders (``"male"``/``"female"``).
+        playersteams : list of str, optional
+            Only include matches involving these teams (in addition to ``self.teams``).
+        teammates : list of str, optional
+            Only include these teams as teammate names.
+        oppositionbatters, oppositionbowlers, oppositionteams : list of str, optional
+            Only include matches against these batters / bowlers / teams.
+        venue, event : list of str, optional
+            Only include matches at these venues or in these events.
+        teamtype : list of str, optional
+            Only include matches between these team levels.
+        matchresult : list of str, optional
+            Only include matches with these outcomes (winner names, "draw", "tie").
+        superover : bool, optional
+            When True, only process super-over innings; when False, exclude them.
+        battingposition, bowlingposition : list, optional
+            Only include balls faced / bowled at these batting positions.
+        fielders : list of str, optional
+            Only include dismissals with these fielders involved.
+        toss, tossdecision : list of str, optional
+            Only include matches won by these toss winners, or using these
+            toss decisions.
+        sumstats : bool
+            When True, add "All Players"/"All Teams" aggregate entries for the
+            games, wins, draws and ties seen in the data.
+        playerindexfile, matchindexfile : str, optional
+            Paths to an alternative ``playerindex.json`` and the directory
+            holding ``matchindex.json`` (defaults: the package directory).
+        """
 
         currentdir = os.path.dirname(os.path.abspath(__file__))
 
@@ -2336,7 +2377,6 @@ class search:
             fielders = []
 
         # load playerindex
-        # need to update playerindexing to make use of custom file as well
         if playerindexfile==None:
             pindexfile = open(f"{currentdir}/playerindex.json")
             playerindex = json.load(pindexfile)
@@ -2409,7 +2449,6 @@ class search:
                 search.addteamstoresult(self, eachteam)
 
         # Ingest zipfile of data
-        # cehck if database is file or folder: then listdir to var, open with abs path below
         if os.path.isfile(database):
             matches = zipfile.ZipFile(database, 'r')
         if os.path.isdir(database):
@@ -2418,7 +2457,6 @@ class search:
         # create an index file for eachfile
         search.fileindexing(self, database, matches,matchindexfile)
 
-        # start = time.time()
         
         # Setup tally of games and results for "all teams" stats.
         allgamesplayed = 0
@@ -2439,7 +2477,6 @@ class search:
                 if int(eachyear) < from_date[0] or int(eachyear) > to_date[0]:
                     continue
                 for eachfile in matchindex["matches"][eachmatchtype][eachyear]:
-                    # print(eachfile)
                     
                     if os.path.isdir(database):
                         matchdata = open(database + "/"+ eachfile)
@@ -2542,8 +2579,6 @@ class search:
                     #                 search.addplayerstoresult(self, eachplayer)
 
                     # All Players and All Teams games/wins/draw/ties record
-                    # TODO rewrite for ties and add these to stats dict. Hard because T20s have superovers to decide ties.
-                    # TODO move this inside games and wins. and move games and wins down after innings finished.
                     if sumstats==True:
                         allgamesplayed += 1
                         if "result" in match["info"]["outcome"] and match["info"]["outcome"]['result'] == "draw":
@@ -2554,7 +2589,6 @@ class search:
                     self.matchtally = {}
                     self.dictmatchtally = {}
                     search.teammatchtallysetup(self,match["info"],match['innings'],superover)
-                    # search.teammatchtallysetupdict(self,match["info"],match['innings'])
 
                     self.playermatchtally = {}
                     search.playermatchtallysetup(self,match["info"],match['innings'],superover)
@@ -2567,17 +2601,12 @@ class search:
                             continue
                         if not superover and "super_over" in eachinnings:
                             continue
-                        # if superover and "super_over" not in eachinnings:
-                        #     continue
                         
                         for eachteam in match["info"]["teams"]:
                             battingteam = eachinnings["team"]
                             if eachteam != eachinnings["team"]:
                                 bowlingteam = eachteam 
 
-                        # PROBLEM this is getting created before the first match where allplayers scores is create.
-                        # Setup running tally of innings scores
-                        # search.setupinningscores(self)
 
                         # Create list of batters in for this innings.
                         battingorder = []
@@ -2675,23 +2704,17 @@ class search:
                                 if "extras" not in eachball:
                                     legdel+=1
 
-                        # Should move this to recordign at end of match so I can put in dervied innings stats like net boundary %
                         # Record Player innings and ball by ball stats
                         if (self.players or self.allplayers==True):
                             search.playerinnings(self,matchtimetuple, match["info"], nthinnings, eachinnings["team"], eachmatchtype, battingorder, bowlingorder,tempplayerindex, match['innings'])
-                            # if len(self.playersballresult["Defence"]) != len(self.playersballresult["Target"]):
-                            # print(eachfile)
                         
                         # Record Team innings and ball by ball stats
                         if self.teams or self.allteams==True:
 
                             # Team innings score
-                            # if eachinnings["team"] in self.result:
                             search.teaminnings(self, eachinnings["team"], nthinnings, match["info"], matchtimetuple, match['innings'],tempplayerindex,eachfile)
 
 
-                            # if len(self.inningsresult["Defence"])!=len(self.inningsresult["Innings"]):
-                            #     print(eachfile)
                                 
                         
 
@@ -2703,11 +2726,7 @@ class search:
             matches.close()
         mindexfile.close()
         pindexfile.close()
-        # print(f'Time after stats(): {time.time() - start}')
 
-        # for y in self.teamsballresult.keys():
-        #     print(y, len(self.teamsballresult[y]))
-        #  print(self.inningsresult)
 
         if self.players or self.allplayers==True:
             self.ballresult = pd.DataFrame(self.playersballresult)#.infer_objects()
@@ -2715,30 +2734,22 @@ class search:
         if self.teams or self.allteams==True:
             self.ballresult = pd.DataFrame(self.teamsballresult)
 
-        # print(f'Time after self.ballresult creation: {time.time() - start}')
         self.inningsresult = pd.DataFrame(self.inningsresult)
 
-        # This is commented out because it auto-includes time which doesn't look good for plotting.
         self.ballresult["Date"] = pd.to_datetime(self.ballresult["Date"])
         self.inningsresult["Date"] = pd.to_datetime(self.inningsresult["Date"])
 
-        # print(f'Time after self.inningsresult creation: {time.time() - start}')
         # Derived Stats
         search.derivedstats(self)
 
-        # print(f'Time after derivedstats(): {time.time() - start}')
         # All Player and All Teams Summing function
         if sumstats:
             search.sumstats(self,allgamesplayed, allgameswinloss, allgamesdrawn,playerindex)
 
 
-        # print(f'Time after sumstats(): {time.time() - start}')
-        # if self.players or self.teams:
         df = pd.DataFrame(self.result)
         self.result = df.transpose().infer_objects()
 
-        # print(self.result.info())
         search.vectorderivedstats(self)
         
         search.cleanup(self)
-        # print(f'Time after transpose(): {time.time() - start}')

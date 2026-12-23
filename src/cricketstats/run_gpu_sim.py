@@ -5,7 +5,7 @@ Loads historical ball-level data via ``cricketstats.search(...).stats(...)``
 (the same source used by the CPU simulator), builds conditional probability
 tables with ``prob_tables.ProbTableBuilder``, then runs a batched simulation
 with ``gpu_matchsim.GPUMatchSimulator`` (CuPy/ROCm) or
-``numba_matchsim.NumbaMatchSimulator`` (Numba, threaded CPU).
+``gpu_matchsim.NumbaMatchSimulator`` (Numba, threaded CPU).
 
 Command line::
 
@@ -29,6 +29,11 @@ Jupyter notebook (same functions, callable directly)::
     results = sim.simulate(n_sims=100_000, matchtype="T20",
                            team_a="Australia", team_b="India")
 
+Match types T20/ODI/ODM simulate 2 innings; ``"Test"``/``"MDM"`` simulate 4
+innings with a shared 450-over whole-match budget (draws possible).
+``simulate(..., inningsorder=[...])`` fixes the batting order for every
+simulation instead of using the per-simulation random toss.
+
 Output: a results DataFrame (printed summary + optional CSV export).
 """
 
@@ -37,14 +42,15 @@ import os
 import sys
 from datetime import date
 
-# Make sibling modules (prob_tables, gpu_matchsim, numba_matchsim) importable
+# Make sibling modules (prob_tables, gpu_matchsim, player_gpu_matchsim) importable
 # when this module is imported from anywhere (script, notebook, other cwd).
 _HERE = os.path.dirname(os.path.abspath(__file__))
 if _HERE not in sys.path:
     sys.path.insert(0, _HERE)
 
 from prob_tables import ProbTableBuilder        # noqa: E402
-from gpu_matchsim import GPUMatchSimulator      # noqa: E402
+from gpu_matchsim import (GPUMatchSimulator,    # noqa: E402
+                          NumbaMatchSimulator)
 
 # Environment variable consulted when no database path is given explicitly
 # (handy in notebooks: export CRICKETSTATS_DATABASE=/path/to/all_json).
@@ -100,6 +106,17 @@ def parse_date(value):
 
 _SEX_MAP = {"men": "male", "women": "female", "male": "male", "female": "female"}
 
+# User-facing match types map onto the raw "Match Type" index keys: T20 sims
+# also search T20Is (cricsheet indexes these under "IT20"), and ODI/ODM and
+# Test/MDM each search both raw values together (see ``load_ballresult``).
+MATCHTYPE_MERGE = {
+    "T20": ["T20", "IT20"],
+    "ODI": ["ODI", "ODM"],
+    "ODM": ["ODI", "ODM"],
+    "Test": ["Test", "MDM"],
+    "MDM": ["Test", "MDM"],
+}
+
 
 def normalize_sex(sex):
     """Map friendly names (men/women) to the raw gender values in the data."""
@@ -129,7 +146,9 @@ def load_ballresult(teams, matchtype="T20", from_date=None, to_date=None,
     teams : list of str
         The two team names to filter on, e.g. ``["Australia", "India"]``.
     matchtype : str
-        ``"T20"``, ``"ODI"`` or ``"ODM"``.
+        ``"T20"``, ``"ODI"``, ``"ODM"``, ``"Test"`` or ``"MDM"``.
+        Related formats are merged via ``MATCHTYPE_MERGE``: T20 sims also
+        include T20Is; ODI/ODM and Test/MDM each search both raw values.
     from_date, to_date : str or tuple, optional
         ``"YYYY-MM-DD"`` strings or ``(year, month, day)`` tuples. Default to
         2000-01-01 through today.
@@ -164,7 +183,7 @@ def load_ballresult(teams, matchtype="T20", from_date=None, to_date=None,
         database=_resolve_database(database),
         from_date=parse_date(from_date),
         to_date=parse_date(to_date),
-        matchtype=[matchtype],
+        matchtype=MATCHTYPE_MERGE.get(matchtype, [matchtype]),
         betweenovers=[], innings=[], sex=normalize_sex(sex),
         playersteams=[], oppositionbatters=[], oppositionbowlers=[],
         oppositionteams=[], venue=[], event=[], matchresult=[], superover=None,
@@ -191,7 +210,7 @@ def _gpu_cleanup():
         pass
 
 
-def make_simulator(ballresult, use_gpu=True):
+def make_simulator(ballresult, use_gpu=True, matchtype=None):
     """Build conditional probability tables and instantiate the chosen engine.
 
     Parameters
@@ -200,16 +219,19 @@ def make_simulator(ballresult, use_gpu=True):
         Ball-level data (from ``load_ballresult``).
     use_gpu : bool
         True for the CuPy/ROCm GPU engine, False for the Numba CPU engine.
+    matchtype : str, optional
+        ``"Test"``/``"MDM"`` floor the table over-axis at 200 overs (Test
+        matches play ~200 overs per side); other types build as usual.
 
     Returns
     -------
     (simulator, device_label) : tuple
-        ``sim`` has a ``.simulate(n_sims, matchtype, team_a, team_b, seed)``
-        method returning the results DataFrame.
+        ``sim`` has a ``.simulate(n_sims, matchtype, team_a, team_b, seed,
+        inningsorder)`` method returning the results DataFrame.
     """
     builder = ProbTableBuilder(use_gpu=use_gpu)
     builder.extract(ballresult)
-    builder.build_tables()
+    builder.build_tables(matchtype=matchtype)
     if use_gpu:
         builder.summary()
 
@@ -222,7 +244,6 @@ def make_simulator(ballresult, use_gpu=True):
         )
         device = "GPU"
     else:
-        from numba_matchsim import NumbaMatchSimulator   # lazy: only needed on CPU
         sim = NumbaMatchSimulator(
             builder.wicketP, builder.scoreP, builder.extrasP,
             team_ids=builder.team_ids, id_teams=builder.id_teams,
@@ -235,15 +256,20 @@ def make_simulator(ballresult, use_gpu=True):
 
 def simulate(ballresult=None, teams=None, matchtype="T20", n_sims=10_000,
              seed=None, use_gpu=True, from_date=None, to_date=None,
-             database=None, sex=("men",)):
+             database=None, sex=("men",), inningsorder=None):
     """Run the Monte Carlo simulation end-to-end. Notebook-friendly one-call API.
 
     If ``ballresult`` is not supplied it is loaded first (``teams`` is then
     required). Falls back to the Numba/CPU engine automatically if the GPU
     engine fails to build or run.
 
+    ``matchtype`` ``"Test"``/``"MDM"`` simulate a 4-innings multi-day game
+    (shared 450-over budget; draws possible). ``inningsorder`` fixes the
+    batting order for every simulation.
+
     Returns a pandas DataFrame matching the ``simresults`` schema:
-    Innings 1/2 Team/Wickets/Score/Overs plus Winner.
+    Innings 1/2 Team/Wickets/Score/Overs plus Winner (Innings 3/4 columns are
+    added for Test/MDM).
     """
     if ballresult is None:
         if teams is None:
@@ -262,18 +288,21 @@ def simulate(ballresult=None, teams=None, matchtype="T20", n_sims=10_000,
                           list(ballresult["Bowling Team"].unique())))[:2]))
 
     try:
-        sim, device = make_simulator(ballresult, use_gpu=use_gpu)
+        sim, device = make_simulator(ballresult, use_gpu=use_gpu,
+                                     matchtype=matchtype)
     except Exception as e:
         if use_gpu:
             print(f"\n[run_gpu_sim] GPU build/sim failed ({type(e).__name__}: {str(e)[:200]}).")
             print("[run_gpu_sim] Falling back to NumPy (CPU) ...")
-            sim, device = make_simulator(ballresult, use_gpu=False)
+            sim, device = make_simulator(ballresult, use_gpu=False,
+                                         matchtype=matchtype)
         else:
             raise
 
     print(f"[run_gpu_sim] Simulating {n_sims} matches on {device} ...")
     return sim.simulate(n_sims=n_sims, matchtype=matchtype,
-                        team_a=team_a, team_b=team_b, seed=seed)
+                        team_a=team_a, team_b=team_b, seed=seed,
+                        inningsorder=inningsorder)
 
 
 def print_summary(results, teams=None):
@@ -282,14 +311,17 @@ def print_summary(results, teams=None):
     wins = results["Winner"].value_counts()
     total = len(results)
     if teams is None:
-        teams = [t for t in wins.index if t != "Tie"]
+        teams = [t for t in wins.index if t not in ("Tie", "Draw")]
     for team in teams:
         if team in wins.index:
             print(f"  {team}: {wins[team]} ({100 * wins[team] / total:.2f}%)")
     if "Tie" in wins.index:
         print(f"  Tie:   {wins['Tie']} ({100 * wins['Tie'] / total:.2f}%)")
+    if "Draw" in wins.index:
+        print(f"  Draw:  {wins['Draw']} ({100 * wins['Draw'] / total:.2f}%)")
 
-    avg = results.groupby("Winner")[["Innings 1 Score", "Innings 2 Score"]].mean().round()
+    score_cols = [c for c in results.columns if c.endswith(" Score")]
+    avg = results.groupby("Winner")[score_cols].mean().round()
     print("\n=== Mean scores by winner ===")
     print(avg.to_string())
 
@@ -297,7 +329,13 @@ def print_summary(results, teams=None):
 def main():
     parser = argparse.ArgumentParser(description="GPU Monte Carlo cricket match simulator.")
     parser.add_argument("--teams", nargs=2, required=True, metavar=("TEAM_A", "TEAM_B"))
-    parser.add_argument("--matchtype", default="T20", choices=["T20", "ODI", "ODM"])
+    parser.add_argument("--matchtype", default="T20",
+                        choices=["T20", "ODI", "ODM", "Test", "MDM"])
+    parser.add_argument("--inningsorder", nargs=2, default=None,
+                        metavar=("TEAM_A", "TEAM_B"),
+                        help="Fix the batting order for every match (e.g. "
+                             "--inningsorder Australia India); 2-team orders "
+                             "are expanded to 4 for Test/MDM.")
     parser.add_argument("--from-date", required=True, help="YYYY-MM-DD")
     parser.add_argument("--to-date", required=True, help="YYYY-MM-DD")
     parser.add_argument("--database", required=True, help="Path to cricsheet .zip or folder.")
@@ -327,6 +365,7 @@ def main():
     results = simulate(
         ballresult=ballresult, teams=teams, matchtype=args.matchtype,
         n_sims=args.simulations, seed=args.seed, use_gpu=not args.cpu,
+        inningsorder=args.inningsorder,
     )
 
     # 4. Summary + optional export.

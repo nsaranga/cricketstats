@@ -530,7 +530,9 @@ class PlayerGPUMatchSimulator:
             return out
 
         # Random toss per simulation.
-        toss = self._to_numpy(self.cp.random.rand(n_sims)).astype(bool)
+        # NOTE: must compare against 0.5 -- ``rand(...).astype(bool)`` would
+        # make every draw truthy, silently always sending team A in first.
+        toss = self._to_numpy(self.cp.random.rand(n_sims)) < 0.5
         first_ids = np.where(toss, id_a, id_b).astype(np.int32)
         second_ids = np.where(toss, id_b, id_a).astype(np.int32)
         first_names = np.where(toss, team_a, team_b)

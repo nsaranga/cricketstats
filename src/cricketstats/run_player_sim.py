@@ -3,7 +3,10 @@ Entry point for the **player-based** Monte Carlo cricket match simulator.
 
 Same data pipeline and CLI as ``run_gpu_sim.py``, but builds per-*player*
 probability tables via ``prob_tables.ProbTableBuilder.build_player_tables``
-and simulates with ``player_gpu_matchsim.PlayerGPUMatchSimulator``. Every ball
+and simulates with ``player_gpu_matchsim.PlayerGPUMatchSimulator`` (GPU or
+vectorised NumPy) or, for ``use_gpu=False``, the Numba-compiled
+``player_gpu_matchsim.NumbaPlayerMatchSimulator`` (~20-75x the NumPy path,
+distributionally equivalent; RNG streams differ per engine). Every ball
 outcome is conditioned on the individual batter on strike and the individual
 bowler facing them (their empirical distributions combined multiplicatively,
 i.e. P(outcome) ∝ P_batter(outcome) * P_bowler(outcome)).
@@ -68,14 +71,15 @@ for _p in (_HERE, _PARENT):
         sys.path.insert(0, _p)
 
 from prob_tables import ProbTableBuilder                      # noqa: E402
-from player_gpu_matchsim import PlayerGPUMatchSimulator         # noqa: E402
+from player_gpu_matchsim import (PlayerGPUMatchSimulator,      # noqa: E402
+                                 NumbaPlayerMatchSimulator)
 # Reuse the data-loading / summary / CLI plumbing from the team runner.
 from run_gpu_sim import (load_ballresult, print_summary,         # noqa: E402
                          _gpu_cleanup)
 
 
 def make_player_simulator(ballresult, use_gpu=True, teams=None,
-                          bowler_weights=None):
+                          bowler_weights=None, declare_model=False):
     """Extract ball data and build the player-based tables + simulator.
 
     Parameters
@@ -89,6 +93,10 @@ def make_player_simulator(ballresult, use_gpu=True, teams=None,
         ``{team -> {bowler: weight}}`` (or list per team) summing to 1; defines
         how much each listed bowler's historical record contributes to the
         bowling side's over-outcome distribution (custom teams only).
+    declare_model : bool
+        Enable the data-calibrated declaration model for multi-day formats
+        (see ``declaration_model``); defaults to off here — the ``simulate``
+        entry point turns it on automatically for Test/MDM.
 
     Returns ``(simulator, device_label)`` where ``simulator.simulate(...)``
     has the same signature as ``GPUMatchSimulator.simulate``.
@@ -101,13 +109,29 @@ def make_player_simulator(ballresult, use_gpu=True, teams=None,
     else:
         tables = builder.build_player_tables()
 
-    sim = PlayerGPUMatchSimulator(
-        tables,
-        team_ids=builder.team_ids,
-        id_teams=builder.id_teams,
-        use_gpu=use_gpu,
-    )
-    device = "GPU" if use_gpu else "CPU (NumPy)"
+    if use_gpu:
+        sim = PlayerGPUMatchSimulator(
+            tables,
+            team_ids=builder.team_ids,
+            id_teams=builder.id_teams,
+            use_gpu=True,
+            declare_model=declare_model,
+        )
+    else:
+        # CPU: numba-compiled per-match kernels (prange over simulations),
+        # distributionally equivalent to the numpy path but ~20-75x faster;
+        # the RNG stream differs per engine, so seeds are only reproducible
+        # within an engine.
+        sim = NumbaPlayerMatchSimulator(
+            tables,
+            team_ids=builder.team_ids,
+            id_teams=builder.id_teams,
+            declare_model=declare_model,
+        )
+    if declare_model and sim.declare_H is None:
+        print("[run_player_sim] WARNING: declaration model requested but the "
+              "table pickle is unavailable; multi-day matches will not declare.")
+    device = "GPU" if use_gpu else "CPU (Numba)"
     print(f"[run_player_sim] Batter table: {tables['wicketBatterP'].shape} "
           f"| Bowler wicket table: {tables['wicketBowlerP'].shape}")
     return sim, device
@@ -116,7 +140,7 @@ def make_player_simulator(ballresult, use_gpu=True, teams=None,
 def simulate(ballresult=None, teams=None, matchtype="T20", n_sims=10_000,
              seed=None, use_gpu=True, from_date=None, to_date=None,
              database=None, sex=("men",), inningsorder=None,
-             bowler_weights=None):
+             bowler_weights=None, declare_model=None):
     """Run the player-based Monte Carlo simulation end-to-end.
 
     ``teams`` may be a list of two team names (full-population player tables)
@@ -125,7 +149,14 @@ def simulate(ballresult=None, teams=None, matchtype="T20", n_sims=10_000,
     supplied it is loaded first (``teams`` is then required). Falls back to
     the NumPy/CPU engine automatically if the GPU engine fails to build or
     run.
+
+    ``declare_model``: None (default) enables the data-calibrated declaration
+    model automatically for the multi-day formats (Test/MDM) — this is what
+    frees overs for the fourth innings (see ``declaration_model`` and
+    ``BUDGET_FIX_PLAN.md``); pass ``declare_model=False`` to disable it.
     """
+    if declare_model is None:
+        declare_model = matchtype in ("Test", "MDM")
     custom_teams = teams if isinstance(teams, dict) else None
     load_teams = teams
     if custom_teams is not None:
@@ -157,13 +188,15 @@ def simulate(ballresult=None, teams=None, matchtype="T20", n_sims=10_000,
     try:
         sim, device = make_player_simulator(ballresult, use_gpu=use_gpu,
                                             teams=teams,
-                                            bowler_weights=bowler_weights)
+                                            bowler_weights=bowler_weights,
+                                            declare_model=declare_model)
     except Exception as e:
         if use_gpu:
             print(f"\n[run_player_sim] GPU build/sim failed ({type(e).__name__}: "
                   f"{str(e)[:200]}).")
             print("[run_player_sim] Falling back to NumPy (CPU) ...")
-            sim, device = make_player_simulator(ballresult, use_gpu=False)
+            sim, device = make_player_simulator(ballresult, use_gpu=False,
+                                                declare_model=declare_model)
         else:
             raise
 
@@ -176,7 +209,8 @@ def simulate(ballresult=None, teams=None, matchtype="T20", n_sims=10_000,
 def simulate_custom_teams(teams, matchtype="T20", n_sims=10_000,
                          bowler_weights=None, seed=None, use_gpu=True,
                          from_date=None, to_date=None, database=None,
-                         sex=("men",), inningsorder=None):
+                         sex=("men",), inningsorder=None,
+                         declare_model=None):
     """Simulate a match between two *custom* team rosters (notebook-friendly).
 
     Parameters
@@ -195,7 +229,7 @@ def simulate_custom_teams(teams, matchtype="T20", n_sims=10_000,
                     n_sims=n_sims, seed=seed, use_gpu=use_gpu,
                     from_date=from_date, to_date=to_date, database=database,
                     sex=sex, inningsorder=inningsorder,
-                    bowler_weights=bowler_weights)
+                    bowler_weights=bowler_weights, declare_model=declare_model)
 
 
 def main():
@@ -217,6 +251,9 @@ def main():
     parser.add_argument("--sex", nargs="+", default=["men"],
                         choices=["men", "women", "male", "female"])
     parser.add_argument("--seed", type=int, default=None)
+    parser.add_argument("--no-declare-model", action="store_true",
+                        help="Disable the data-calibrated declaration model "
+                             "(multi-day formats use it by default).")
     parser.add_argument("--cpu", action="store_true",
                         help="Force NumPy (CPU) instead of CuPy/ROCm GPU.")
     parser.add_argument("--output", default=None, help="Optional CSV output path.")
@@ -238,6 +275,7 @@ def main():
         ballresult=ballresult, teams=teams, matchtype=args.matchtype,
         n_sims=args.simulations, seed=args.seed, use_gpu=not args.cpu,
         inningsorder=args.inningsorder,
+        declare_model=False if args.no_declare_model else None,
     )
 
     print_summary(results, teams=teams)

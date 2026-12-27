@@ -210,7 +210,8 @@ def _gpu_cleanup():
         pass
 
 
-def make_simulator(ballresult, use_gpu=True, matchtype=None):
+def make_simulator(ballresult, use_gpu=True, matchtype=None,
+                   declare_model=None):
     """Build conditional probability tables and instantiate the chosen engine.
 
     Parameters
@@ -222,6 +223,10 @@ def make_simulator(ballresult, use_gpu=True, matchtype=None):
     matchtype : str, optional
         ``"Test"``/``"MDM"`` floor the table over-axis at 200 overs (Test
         matches play ~200 overs per side); other types build as usual.
+    declare_model : bool or None
+        Enable the data-calibrated declaration model for multi-day formats
+        (see ``declaration_model``). None (default) enables it automatically
+        for Test/MDM; pass ``declare_model=False`` to disable.
 
     Returns
     -------
@@ -229,6 +234,8 @@ def make_simulator(ballresult, use_gpu=True, matchtype=None):
         ``sim`` has a ``.simulate(n_sims, matchtype, team_a, team_b, seed,
         inningsorder)`` method returning the results DataFrame.
     """
+    if declare_model is None:
+        declare_model = matchtype in ("Test", "MDM")
     builder = ProbTableBuilder(use_gpu=use_gpu)
     builder.extract(ballresult)
     builder.build_tables(matchtype=matchtype)
@@ -241,6 +248,7 @@ def make_simulator(ballresult, use_gpu=True, matchtype=None):
             builder.wicketP, builder.scoreP, builder.extrasP,
             team_ids=builder.team_ids, id_teams=builder.id_teams, use_gpu=True,
             innings_values=builder.innings_values,
+            declare_model=declare_model,
         )
         device = "GPU"
     else:
@@ -248,15 +256,23 @@ def make_simulator(ballresult, use_gpu=True, matchtype=None):
             builder.wicketP, builder.scoreP, builder.extrasP,
             team_ids=builder.team_ids, id_teams=builder.id_teams,
             innings_values=builder.innings_values,
+            declare_model=declare_model,
         )
         device = "CPU (Numba)"
+
+    _active = getattr(sim, "_use_declare", 1) == 1 \
+        and getattr(sim, "declare_H", None) is not None
+    if declare_model and not _active:
+        print("[run_gpu_sim] WARNING: declaration model requested but the "
+              "table pickle is unavailable; multi-day matches will not declare.")
 
     return sim, device
 
 
 def simulate(ballresult=None, teams=None, matchtype="T20", n_sims=10_000,
              seed=None, use_gpu=True, from_date=None, to_date=None,
-             database=None, sex=("men",), inningsorder=None):
+             database=None, sex=("men",), inningsorder=None,
+             declare_model=None):
     """Run the Monte Carlo simulation end-to-end. Notebook-friendly one-call API.
 
     If ``ballresult`` is not supplied it is loaded first (``teams`` is then
@@ -266,6 +282,11 @@ def simulate(ballresult=None, teams=None, matchtype="T20", n_sims=10_000,
     ``matchtype`` ``"Test"``/``"MDM"`` simulate a 4-innings multi-day game
     (shared 450-over budget; draws possible). ``inningsorder`` fixes the
     batting order for every simulation.
+
+    ``declare_model``: None (default) enables the data-calibrated declaration
+    model automatically for the multi-day formats (Test/MDM) — this is what
+    frees overs for the fourth innings (see ``declaration_model`` and
+    ``BUDGET_FIX_PLAN.md``); pass ``declare_model=False`` to disable it.
 
     Returns a pandas DataFrame matching the ``simresults`` schema:
     Innings 1/2 Team/Wickets/Score/Overs plus Winner (Innings 3/4 columns are
@@ -289,13 +310,15 @@ def simulate(ballresult=None, teams=None, matchtype="T20", n_sims=10_000,
 
     try:
         sim, device = make_simulator(ballresult, use_gpu=use_gpu,
-                                     matchtype=matchtype)
+                                     matchtype=matchtype,
+                                     declare_model=declare_model)
     except Exception as e:
         if use_gpu:
             print(f"\n[run_gpu_sim] GPU build/sim failed ({type(e).__name__}: {str(e)[:200]}).")
             print("[run_gpu_sim] Falling back to NumPy (CPU) ...")
             sim, device = make_simulator(ballresult, use_gpu=False,
-                                         matchtype=matchtype)
+                                         matchtype=matchtype,
+                                         declare_model=declare_model)
         else:
             raise
 
@@ -343,6 +366,9 @@ def main():
     parser.add_argument("--sex", nargs="+", default=["men"],
                         choices=["men", "women", "male", "female"])
     parser.add_argument("--seed", type=int, default=None)
+    parser.add_argument("--no-declare-model", action="store_true",
+                        help="Disable the data-calibrated declaration model "
+                             "(multi-day formats use it by default).")
     parser.add_argument("--cpu", action="store_true",
                         help="Force NumPy (CPU) instead of CuPy/ROCm GPU.")
     parser.add_argument("--output", default=None, help="Optional CSV output path.")

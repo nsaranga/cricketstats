@@ -470,10 +470,68 @@ class ProbTableBuilder:
                 M[ti, pos[nm]] = 1
         return M
 
+    def _finalise_player_table_innings(self, counts, weight_rows, threshold):
+        """Raw disjoint counts -> probabilities with an innings axis.
+
+        ``counts`` is an (n_rows, n_inn, n_state, n_cols) array of raw counts
+        (axis 1 is the raw 1-based innings label, axis 2 the cumulative
+        game-state bin).  The same three steps as
+        :meth:`_finalise_player_table` apply, applied independently to each
+        innings slice:
+
+        1. **Cumulative construction** along the state axis (per innings).
+        2. **Row normalisation** of every (player, innings, state) row.
+        3. **Threshold fallback**: a player whose *total* historical balls
+           across all innings is below ``threshold`` has all of their innings
+           slices replaced by the pooled distribution of the team(s) listing
+           them (pooled per innings/state row).
+
+        On top of that, an (player, innings) slice with no history at all
+        (e.g. a bowler never used in the 4th innings of the loaded data) is
+        filled from that player's own pooled across-innings distribution, so
+        conditioning on a rare innings never produces all-zero rows.
+        """
+        C = np.cumsum(self._to_numpy(counts).astype(np.float64), axis=2)
+        n_rows, n_inn, n_state, n_cols = C.shape
+
+        sums = C.sum(axis=-1, keepdims=True)
+        P = np.where(sums > 0, C / np.where(sums > 0, sums, 1.0), 0.0)
+
+        # Total historical balls per player (across all innings/states).
+        tot = C.sum(axis=(1, 2, 3))  # (n_rows,)
+
+        # Team-pooled distributions, pooled per (innings, state) row.
+        # P is (player, innings, state, outcome); weight_rows is (team, player).
+        pools = np.einsum("tr,risk->tisk", weight_rows, P)
+        psum = pools.sum(axis=-1, keepdims=True)
+        pools = np.where(psum > 0, pools / np.where(psum > 0, psum, 1.0), 0.0)
+
+        out = P
+        thin = tot < threshold
+        if thin.any():
+            n_mem = weight_rows.sum(axis=0)
+            avg = np.einsum("tr,tisk->risk", weight_rows, pools)
+            avg /= np.where(n_mem > 0, n_mem, 1)[:, None, None, None]
+            out = P.copy()
+            out[thin] = avg[thin]
+
+        # Fill empty (player, innings) slices from the player's own pooled
+        # across-innings distribution (state rows normalised per outcome).
+        slice_tot = out.sum(axis=(2, 3))                  # (n_rows, n_inn)
+        empty = slice_tot == 0
+        if empty.any():
+            pooled = out.sum(axis=1)                       # (n_rows, n_state, n_cols)
+            ptot = pooled.sum(axis=-1, keepdims=True)
+            pooled = np.where(ptot > 0, pooled / np.where(ptot > 0, ptot, 1.0), 0.0)
+            r_idx, i_idx = np.nonzero(empty)
+            out[r_idx, i_idx] = pooled[r_idx]
+        return out
+
     def build_player_tables(self, score_bins: int = 7, extras_bins: int = 6,
                             max_batters_per_team: int = 11,
                             min_batter_history: int = 50,
-                            min_bowler_history: int = 36):
+                            min_bowler_history: int = 36,
+                            condition_innings: bool = True):
         """Build per-player marginal probability tables (CPU or GPU).
 
         This is the player-level counterpart of :meth:`build_team_tables`.
@@ -519,6 +577,13 @@ class ProbTableBuilder:
             Minimum total balls bowled for a bowler to keep their own
             empirical distribution (default 36); thinner bowlers fall back
             to the roster-wide pool.
+        condition_innings : bool
+            When True (default), the five outcome tables gain an innings
+            axis: shape (n_player, n_innings, ..., outcome), indexed by the
+            raw 1-based innings label of the match innings being simulated
+            (limited-overs: 1-2; multi-day: 1-4), so run-scoring, wicket and
+            extras probabilities are conditioned on which innings of the
+            match it is.
 
         Returns
         -------
@@ -528,6 +593,7 @@ class ProbTableBuilder:
             ``scoreBatterP``   : (n_batters, score_bins)
             ``scoreBowlerP``   : (n_bowlers, score_bins)
             ``extrasBowlerP``  : (n_bowlers, extras_bins)
+            (each gains an innings axis when ``condition_innings=True``)
             ``team_batters``   : {team -> int array of batting-order ids}
             ``team_bowlers``   : {team -> float array of bowler usage probs}
         """
@@ -561,33 +627,82 @@ class ProbTableBuilder:
         ones_b = np.ones((1, n_b))
         ones_w = np.ones((1, n_w))
 
-        # --- Wicket tables: P(outcome | batter) and P(outcome | bowler) ----
-        idx_wb = batter * 2 + out_enc
-        counts_wb = cp.bincount(idx_wb, minlength=n_b * 2)
-        wicketBatterP = self._to_device_arr(self._finalise_player_table(
-            counts_wb.reshape(n_b, 1, 2), ones_b, min_batter_history))
+        # ---- Innings axis (optional conditioning dimension) --------------
+        # Indexed by the raw 1-based innings label (same convention as the
+        # team tables): the axis has (highest label + 1) slots, label L lives
+        # in slot L (slot 0 is unused for 1-based data).
+        if condition_innings:
+            inn_np = self._to_numpy(self.innings)
+            n_inn_axis = max(1, int(inn_np.max()) + 1) if inn_np.size else 1
+            inn_dev = self._to_device_arr(
+                np.clip(inn_np, 0, n_inn_axis - 1).astype(np.int64))
+            fin_inn = self._finalise_player_table_innings
+        else:
+            n_inn_axis = 1
+            inn_dev = None
+            fin_inn = self._finalise_player_table
 
-        idx_wq = bowler * 2 + out_enc
-        counts_wq = cp.bincount(idx_wq, minlength=n_w * 2)
-        wicketBowlerP = self._to_device_arr(self._finalise_player_table(
-            counts_wq.reshape(n_w, 1, 2), ones_w, min_bowler_history))
+        # --- Wicket tables: P(outcome | batter) and P(outcome | bowler) ----
+        if condition_innings:
+            counts_wb = cp.bincount((batter * n_inn_axis + inn_dev) * 2 + out_enc,
+                                    minlength=n_b * n_inn_axis * 2)
+            wicketBatterP = self._to_device_arr(fin_inn(
+                counts_wb.reshape(n_b, n_inn_axis, 1, 2), ones_b,
+                min_batter_history))
+
+            counts_wq = cp.bincount((bowler * n_inn_axis + inn_dev) * 2 + out_enc,
+                                    minlength=n_w * n_inn_axis * 2)
+            wicketBowlerP = self._to_device_arr(fin_inn(
+                counts_wq.reshape(n_w, n_inn_axis, 1, 2), ones_w,
+                min_bowler_history))
+        else:
+            idx_wb = batter * 2 + out_enc
+            counts_wb = cp.bincount(idx_wb, minlength=n_b * 2)
+            wicketBatterP = self._to_device_arr(self._finalise_player_table(
+                counts_wb.reshape(n_b, 1, 2), ones_b, min_batter_history))
+
+            idx_wq = bowler * 2 + out_enc
+            counts_wq = cp.bincount(idx_wq, minlength=n_w * 2)
+            wicketBowlerP = self._to_device_arr(self._finalise_player_table(
+                counts_wq.reshape(n_w, 1, 2), ones_w, min_bowler_history))
 
         # --- Score tables: P(runs | batter) and P(runs | bowler) ----------
-        idx_sb = batter * score_bins + score_c
-        counts_sb = cp.bincount(idx_sb, minlength=n_b * score_bins)
-        scoreBatterP = self._to_device_arr(self._finalise_player_table(
-            counts_sb.reshape(n_b, 1, score_bins), ones_b, min_batter_history))
+        if condition_innings:
+            counts_sb = cp.bincount(
+                (batter * n_inn_axis + inn_dev) * score_bins + score_c,
+                minlength=n_b * n_inn_axis * score_bins)
+            scoreBatterP = self._to_device_arr(fin_inn(
+                counts_sb.reshape(n_b, n_inn_axis, 1, score_bins), ones_b,
+                min_batter_history))
 
-        idx_sq = bowler * score_bins + score_c
-        counts_sq = cp.bincount(idx_sq, minlength=n_w * score_bins)
-        scoreBowlerP = self._to_device_arr(self._finalise_player_table(
-            counts_sq.reshape(n_w, 1, score_bins), ones_w, min_bowler_history))
+            counts_sq = cp.bincount(
+                (bowler * n_inn_axis + inn_dev) * score_bins + score_c,
+                minlength=n_w * n_inn_axis * score_bins)
+            scoreBowlerP = self._to_device_arr(fin_inn(
+                counts_sq.reshape(n_w, n_inn_axis, 1, score_bins), ones_w,
+                min_bowler_history))
 
-        # --- Extras table: P(extras | bowler) ------------------------------
-        idx_eb = bowler * extras_bins + extras_c
-        counts_eb = cp.bincount(idx_eb, minlength=n_w * extras_bins)
-        extrasBowlerP = self._to_device_arr(self._finalise_player_table(
-            counts_eb.reshape(n_w, 1, extras_bins), ones_w, min_bowler_history))
+            counts_eb = cp.bincount(
+                (bowler * n_inn_axis + inn_dev) * extras_bins + extras_c,
+                minlength=n_w * n_inn_axis * extras_bins)
+            extrasBowlerP = self._to_device_arr(fin_inn(
+                counts_eb.reshape(n_w, n_inn_axis, 1, extras_bins), ones_w,
+                min_bowler_history))
+        else:
+            idx_sb = batter * score_bins + score_c
+            counts_sb = cp.bincount(idx_sb, minlength=n_b * score_bins)
+            scoreBatterP = self._to_device_arr(self._finalise_player_table(
+                counts_sb.reshape(n_b, 1, score_bins), ones_b, min_batter_history))
+
+            idx_sq = bowler * score_bins + score_c
+            counts_sq = cp.bincount(idx_sq, minlength=n_w * score_bins)
+            scoreBowlerP = self._to_device_arr(self._finalise_player_table(
+                counts_sq.reshape(n_w, 1, score_bins), ones_w, min_bowler_history))
+
+            idx_eb = bowler * extras_bins + extras_c
+            counts_eb = cp.bincount(idx_eb, minlength=n_w * extras_bins)
+            extrasBowlerP = self._to_device_arr(self._finalise_player_table(
+                counts_eb.reshape(n_w, 1, extras_bins), ones_w, min_bowler_history))
 
         # --- Batting orders per team: batters ranked by balls faced ---------
         n_teams = len(self.id_teams)
@@ -630,18 +745,34 @@ class ProbTableBuilder:
                 v = v + 1.0 / len(v)
             return v
 
+        # Base vectors stay pooled across innings (population priors for the
+        # lift composition); pool the innings axis when it exists.
+        def _pool_innings(counts, n_rows, n_cols):
+            if condition_innings:
+                counts = self._to_numpy(counts).reshape(
+                    n_rows, n_inn_axis, n_cols).sum(axis=1)
+            else:
+                counts = self._to_numpy(counts).reshape(n_rows, n_cols)
+            return _base_vec(counts)
+
         self.player_tables = {
             "wicketBatterP": wicketBatterP,
             "wicketBowlerP": wicketBowlerP,
             "scoreBatterP": scoreBatterP,
             "scoreBowlerP": scoreBowlerP,
             "extrasBowlerP": extrasBowlerP,
-            "base_wicketP": _base_vec(counts_wb.reshape(n_b, 2)),
-            "base_scoreP": _base_vec(counts_sq.reshape(n_w, score_bins)),
-            "base_extrasP": _base_vec(counts_eb.reshape(n_w, extras_bins)),
+            "base_wicketP": _pool_innings(counts_wb, n_b, 2),
+            "base_scoreP": _pool_innings(counts_sq, n_w, score_bins),
+            "base_extrasP": _pool_innings(counts_eb, n_w, extras_bins),
             "team_batters": team_batters,
             "team_bowlers": team_bowlers,
+            "condition_state": False,
+            "condition_innings": condition_innings,
+            "n_innings_axis": n_inn_axis,
         }
+        if condition_innings:
+            print(f"[prob_tables] Innings conditioning ON: innings axis "
+                  f"size={n_inn_axis} (raw 1-based labels 1..{n_inn_axis - 1})")
         return self.player_tables
 
     # ------------------------------------------------------------------
@@ -674,6 +805,7 @@ class ProbTableBuilder:
                                    min_batter_history: int = 50,
                                    min_bowler_history: int = 36,
                                    condition_state: bool = True,
+                                   condition_innings: bool = True,
                                    batter_edges=BATTER_BF_EDGES,
                                    bowler_edges=BOWLER_OVER_EDGES):
         """Build player-level tables restricted to a user-supplied roster.
@@ -717,6 +849,13 @@ class ProbTableBuilder:
             by default) and the bowler tables by the *over of the innings*
             being bowled (edges ``bowler_edges``, cumulative groups of 4
             overs, 30 bins by default).
+        condition_innings : bool
+            When True (default), the five outcome tables gain an innings
+            axis: shape (n_player, n_innings, [n_state], outcome), indexed
+            by the raw 1-based innings label of the match innings being
+            simulated (limited-overs: 1-2; multi-day: 1-4), so run-scoring,
+            wicket and extras probabilities are conditioned on which innings
+            of the match it is.
         batter_edges, bowler_edges
             Custom state cut points (see ``BATTER_BF_EDGES`` /
             ``BOWLER_OVER_EDGES``).
@@ -871,6 +1010,21 @@ class ProbTableBuilder:
             bfbin = overbin = None
             n_bf = n_ob = 1
 
+        # ---- Innings axis (optional conditioning dimension) --------------
+        # Indexed by the raw 1-based innings label (same convention as the
+        # team tables): the axis has (highest label + 1) slots, label L lives
+        # in slot L (slot 0 is unused for 1-based data).
+        if condition_innings:
+            inn_np = self._to_numpy(self.innings)
+            n_inn_axis = max(1, int(inn_np.max()) + 1) if inn_np.size else 1
+            inn_dev = self._to_device_arr(
+                np.clip(inn_np, 0, n_inn_axis - 1).astype(np.int64))
+            fin_inn = self._finalise_player_table_innings
+        else:
+            n_inn_axis = 1
+            inn_dev = None
+            fin_inn = self._finalise_player_table
+
         # Threshold fallback pools: thin-history players fall back to the
         # pooled distribution of the team(s) that list them (a weighted
         # mixture when the user gave bowler weights), instead of a smooth
@@ -886,71 +1040,86 @@ class ProbTableBuilder:
                 for nm, wi in zip(bowl_lists[team], w_arr):
                     wmat_bowl[ti, bowl_compact[nm]] = float(wi)
 
-        def finalise(counts_dev, n_rows, n_cols, wmat, threshold):
+        def finalise(counts_dev, n_rows, n_cols, wmat, threshold, n_state):
+            if condition_innings:
+                counts_np = self._to_numpy(counts_dev).reshape(
+                    n_rows, n_inn_axis, n_state, n_cols)
+                return self._to_device_arr(
+                    self._finalise_player_table_innings(
+                        counts_np, wmat, threshold))
             counts_np = self._to_numpy(counts_dev).reshape(
-                n_rows, -1, n_cols)
+                n_rows, n_state, n_cols)
             return self._to_device_arr(self._finalise_player_table(
                 counts_np, wmat, threshold))
 
         if condition_state:
-            # Flat index layout: (player * n_state + state) * n_cols + col.
+            # Flat index layout: ((player * n_inn + inn) * n_state + state)
+            # * n_cols + col.
+            mb_i = mb[sel_b] if not condition_innings else \
+                (mb[sel_b] * n_inn_axis + inn_dev[sel_b])
+            q_i = q[sel_q] if not condition_innings else \
+                (q[sel_q] * n_inn_axis + inn_dev[sel_q])
             counts_wb = cp.bincount(
-                mb[sel_b] * (n_bf * 2) + bfbin[sel_b] * 2 + out_enc[sel_b],
-                minlength=n_b * n_bf * 2)
+                mb_i * (n_bf * 2) + bfbin[sel_b] * 2 + out_enc[sel_b],
+                minlength=n_b * n_inn_axis * n_bf * 2)
             wicketBatterP = finalise(counts_wb, n_b, 2, wmat_bat,
-                                     min_batter_history)
+                                     min_batter_history, n_bf)
 
             counts_wq = cp.bincount(
-                q[sel_q] * (n_ob * 2) + overbin[sel_q] * 2 + out_enc[sel_q],
-                minlength=n_w * n_ob * 2)
+                q_i * (n_ob * 2) + overbin[sel_q] * 2 + out_enc[sel_q],
+                minlength=n_w * n_inn_axis * n_ob * 2)
             wicketBowlerP = finalise(counts_wq, n_w, 2, wmat_bowl,
-                                     min_bowler_history)
+                                     min_bowler_history, n_ob)
 
             counts_sb = cp.bincount(
-                mb[sel_b] * (n_bf * score_bins) +
+                mb_i * (n_bf * score_bins) +
                 bfbin[sel_b] * score_bins + score_c[sel_b],
-                minlength=n_b * n_bf * score_bins)
+                minlength=n_b * n_inn_axis * n_bf * score_bins)
             scoreBatterP = finalise(counts_sb, n_b, score_bins, wmat_bat,
-                                    min_batter_history)
+                                    min_batter_history, n_bf)
 
             counts_sq = cp.bincount(
-                q[sel_q] * (n_ob * score_bins) +
+                q_i * (n_ob * score_bins) +
                 overbin[sel_q] * score_bins + score_c[sel_q],
-                minlength=n_w * n_ob * score_bins)
+                minlength=n_w * n_inn_axis * n_ob * score_bins)
             scoreBowlerP = finalise(counts_sq, n_w, score_bins, wmat_bowl,
-                                    min_bowler_history)
+                                    min_bowler_history, n_ob)
 
             counts_eb = cp.bincount(
-                q[sel_q] * (n_ob * extras_bins) +
+                q_i * (n_ob * extras_bins) +
                 overbin[sel_q] * extras_bins + extras_c[sel_q],
-                minlength=n_w * n_ob * extras_bins)
+                minlength=n_w * n_inn_axis * n_ob * extras_bins)
             extrasBowlerP = finalise(counts_eb, n_w, extras_bins, wmat_bowl,
-                                     min_bowler_history)
+                                     min_bowler_history, n_ob)
         else:
-            counts_wb = cp.bincount(mb[sel_b] * 2 + out_enc[sel_b],
-                                    minlength=n_b * 2)
+            mb_i = mb[sel_b] if not condition_innings else \
+                (mb[sel_b] * n_inn_axis + inn_dev[sel_b])
+            q_i = q[sel_q] if not condition_innings else \
+                (q[sel_q] * n_inn_axis + inn_dev[sel_q])
+            counts_wb = cp.bincount(mb_i * 2 + out_enc[sel_b],
+                                    minlength=n_b * n_inn_axis * 2)
             wicketBatterP = finalise(counts_wb, n_b, 2, wmat_bat,
-                                     min_batter_history)
+                                     min_batter_history, 1)
 
-            counts_wq = cp.bincount(q[sel_q] * 2 + out_enc[sel_q],
-                                    minlength=n_w * 2)
+            counts_wq = cp.bincount(q_i * 2 + out_enc[sel_q],
+                                    minlength=n_w * n_inn_axis * 2)
             wicketBowlerP = finalise(counts_wq, n_w, 2, wmat_bowl,
-                                     min_bowler_history)
+                                     min_bowler_history, 1)
 
-            counts_sb = cp.bincount(mb[sel_b] * score_bins + score_c[sel_b],
-                                    minlength=n_b * score_bins)
+            counts_sb = cp.bincount(mb_i * score_bins + score_c[sel_b],
+                                    minlength=n_b * n_inn_axis * score_bins)
             scoreBatterP = finalise(counts_sb, n_b, score_bins, wmat_bat,
-                                    min_batter_history)
+                                    min_batter_history, 1)
 
-            counts_sq = cp.bincount(q[sel_q] * score_bins + score_c[sel_q],
-                                    minlength=n_w * score_bins)
+            counts_sq = cp.bincount(q_i * score_bins + score_c[sel_q],
+                                    minlength=n_w * n_inn_axis * score_bins)
             scoreBowlerP = finalise(counts_sq, n_w, score_bins, wmat_bowl,
-                                    min_bowler_history)
+                                    min_bowler_history, 1)
 
-            counts_eb = cp.bincount(q[sel_q] * extras_bins + extras_c[sel_q],
-                                    minlength=n_w * extras_bins)
+            counts_eb = cp.bincount(q_i * extras_bins + extras_c[sel_q],
+                                    minlength=n_w * n_inn_axis * extras_bins)
             extrasBowlerP = finalise(counts_eb, n_w, extras_bins, wmat_bowl,
-                                     min_bowler_history)
+                                     min_bowler_history, 1)
 
         # ---- per-team structures ---------------------------------------
         n_teams = len(team_names)
@@ -964,13 +1133,30 @@ class ProbTableBuilder:
                          else (n_teams, score_bins), dtype=np.float64)
         mix_e = np.zeros((n_teams, n_ob, extras_bins) if condition_state
                          else (n_teams, extras_bins), dtype=np.float64)
+        if condition_innings:
+            # Innings axis inserted after the team axis; the over-bin axis is
+            # only present with state conditioning.
+            if condition_state:
+                mix_w = np.zeros((n_teams, n_inn_axis, n_ob, 2),
+                                 dtype=np.float64)
+                mix_s = np.zeros((n_teams, n_inn_axis, n_ob, score_bins),
+                                 dtype=np.float64)
+                mix_e = np.zeros((n_teams, n_inn_axis, n_ob, extras_bins),
+                                 dtype=np.float64)
+            else:
+                mix_w = np.zeros((n_teams, n_inn_axis, 2), dtype=np.float64)
+                mix_s = np.zeros((n_teams, n_inn_axis, score_bins),
+                                 dtype=np.float64)
+                mix_e = np.zeros((n_teams, n_inn_axis, extras_bins),
+                                 dtype=np.float64)
         mix_teams = []
 
         wicketBowlerP_np = self._to_numpy(wicketBowlerP)
         scoreBowlerP_np = self._to_numpy(scoreBowlerP)
         extrasBowlerP_np = self._to_numpy(extrasBowlerP)
         counts_wq_np = self._to_numpy(counts_wq).reshape(
-            n_w, n_ob if condition_state else 1, 2)
+            n_w, n_inn_axis if condition_innings else 1,
+            n_ob if condition_state else 1, 2)
         _cw_tot = float(counts_wq_np.sum())
         base_out = (float(counts_wq_np[..., 1].sum()) / _cw_tot
                     if _cw_tot > 0 else 0.0)
@@ -995,6 +1181,13 @@ class ProbTableBuilder:
                 # over-bin axis too, so the mixture keeps it as well.
                 rows = np.stack([bowl_compact[nm] for nm in bowls])
                 wc = w_arr[:, None, None] if condition_state else w_arr[:, None]
+                if condition_innings and condition_state:
+                    # Player rows are (n_inn_axis, n_ob, K): broadcast the
+                    # weight over the innings axis too.
+                    wc = w_arr[:, None, None, None]
+                elif condition_innings:
+                    # Player rows are (n_inn_axis, K).
+                    wc = w_arr[:, None, None]
                 mix_w[ti] = (wc * wicketBowlerP_np[rows]).sum(axis=0)
                 mix_s[ti] = (wc * scoreBowlerP_np[rows]).sum(axis=0)
                 mix_e[ti] = (wc * extrasBowlerP_np[rows]).sum(axis=0)
@@ -1039,11 +1232,14 @@ class ProbTableBuilder:
 
             Only used when ``condition_state`` is True: the lift composition
             divides by the population marginal *in the current state*, so the
-            bases carry the same state axis as the bowler tables.
+            bases carry the same state axis as the bowler tables.  When the
+            tables are innings-conditioned the innings axis is pooled away
+            (the base stays a population prior over states, not innings).
             """
+            n_inn_eff = n_inn_axis if condition_innings else 1
             v = (self._to_numpy(counts)
-                 .reshape(n_rows, n_state, n_cols)
-                 .sum(axis=0).astype(np.float64))
+                 .reshape(n_rows, n_inn_eff, n_state, n_cols)
+                 .sum(axis=(0, 1)).astype(np.float64))
             tot = v.sum(axis=1, keepdims=True)
             pos = tot > 0
             v = np.where(pos, v / np.where(pos, tot, 1.0), 1.0 / n_cols)
@@ -1054,11 +1250,16 @@ class ProbTableBuilder:
             base_s = _base_state(counts_sq, n_w, n_ob, score_bins)
             base_e = _base_state(counts_eb, n_w, n_ob, extras_bins)
         else:
-            base_w = _base_vec(self._to_numpy(counts_wb).reshape(n_b, 2))
-            base_s = _base_vec(self._to_numpy(counts_sq)
-                               .reshape(n_w, score_bins))
-            base_e = _base_vec(self._to_numpy(counts_eb)
-                               .reshape(n_w, extras_bins))
+            def _pool2(counts, n_rows, n_cols):
+                c = self._to_numpy(counts)
+                if condition_innings:
+                    c = c.reshape(n_rows, n_inn_axis, n_cols).sum(axis=1)
+                else:
+                    c = c.reshape(n_rows, n_cols)
+                return _base_vec(c)
+            base_w = _pool2(counts_wb, n_b, 2)
+            base_s = _pool2(counts_sq, n_w, score_bins)
+            base_e = _pool2(counts_eb, n_w, extras_bins)
 
         self.player_tables = {
             "wicketBatterP": wicketBatterP,
@@ -1076,6 +1277,8 @@ class ProbTableBuilder:
             "bowler_mix_extras": self._to_device_arr(mix_e),
             "mix_teams": mix_teams,
             "condition_state": condition_state,
+            "condition_innings": condition_innings,
+            "n_innings_axis": n_inn_axis,
             "batter_state_edges": (tuple(batter_edges)
                                    if condition_state else None),
             "bowler_state_edges": (tuple(bowler_edges)
@@ -1093,11 +1296,13 @@ class ProbTableBuilder:
                 tot_m = float(counts_wq_np[rows_m].sum())
                 team_base = (float(counts_wq_np[rows_m][..., 1].sum()) / tot_m
                              if tot_m > 0 else base_out)
-                p_out = (float(np.asarray(mix_w[ti])[..., 1].mean())
-                         if condition_state else float(mix_w[ti, 1]))
+                mw = np.asarray(mix_w[ti])
+                p_out = (float(mw[..., 1].mean())
+                         if (condition_state or condition_innings)
+                         else float(mw[1]))
                 print(f"[prob_tables]   {team}: weighted bowler mix "
                       f"P(out)={p_out:.4f} "
-                      f"{'(mean over over-bins, ' if condition_state else ''}"
+                      f"{'(mean over state bins, ' if (condition_state or condition_innings) else ''}"
                       f"team base {team_base:.4f}, overall roster base "
                       f"{base_out:.4f})")
             print(f"[prob_tables] Custom-roster tables built: "
@@ -1110,6 +1315,9 @@ class ProbTableBuilder:
         if condition_state:
             print(f"[prob_tables] State conditioning ON: "
                   f"batter balls-faced bins={n_bf}, bowler over bins={n_ob}")
+        if condition_innings:
+            print(f"[prob_tables] Innings conditioning ON: innings axis "
+                  f"size={n_inn_axis} (raw 1-based labels 1..{n_inn_axis - 1})")
         return self.player_tables
 
     # ------------------------------------------------------------------

@@ -73,6 +73,10 @@ _HERE = os.path.dirname(os.path.abspath(__file__))
 if _HERE not in sys.path:
     sys.path.insert(0, _HERE)
 
+from declaration_model import (LEAD_BIN_WIDTH, OVERS_BIN_WIDTH,
+                               TABLE_SHAPE as _DECL_TABLE_SHAPE,
+                               load_hazard)
+
 
 def _get_backend(use_gpu=True):
     """Return CuPy if available (and requested), else NumPy."""
@@ -184,6 +188,14 @@ class GPUMatchSimulator:
         ``builder.innings_values`` so the engine indexes the correct table rows.
         If omitted, the engine derives labels ``1..len(innings_values)`` from
         the table's innings axis.
+    declare_model : bool
+        Enable the data-calibrated declaration model for multi-day formats
+        (``declaration_model.py``): each over boundary of a multi-day innings
+        samples Bernoulli(h) from the shipped hazard table, so sides declare
+        when they have a lead and enough time left. This is what frees overs
+        for the fourth innings (fixes the budget-exhaustion bug). Defaults to
+        off; the ``run_gpu_sim`` entry points enable it automatically for
+        Test/MDM when the table pickle is available.
 
     Notes
     -----
@@ -193,7 +205,8 @@ class GPUMatchSimulator:
     """
 
     def __init__(self, wicketP, scoreP, extrasP, team_ids, id_teams,
-                 overs_map=None, use_gpu=True, innings_values=None):
+                 overs_map=None, use_gpu=True, innings_values=None,
+                 declare_model=False):
         self.cp = _get_backend(use_gpu)
         # Move tables onto the active backend so the engine works whether the
         # tables were built with NumPy or CuPy (notebook users mix and match).
@@ -216,6 +229,18 @@ class GPUMatchSimulator:
 
         self.overs_map = overs_map or {"T20": 20, "ODI": 50, "ODM": 50,
                                         "Test": 450, "MDM": 450}
+
+        # ---- Data-calibrated declaration model (multi-day formats) --------
+        # (4, 12, 9) per-over declaration hazard on the fixed grid (see
+        # ``declaration_model``). None = model disabled; multi-day matches
+        # then behave as before (no declarations).
+        self.declare_H = None
+        self._lead_w = LEAD_BIN_WIDTH
+        self._overs_w = OVERS_BIN_WIDTH
+        if declare_model:
+            h = load_hazard()
+            if h is not None:
+                self.declare_H = self._to_device(h)
 
         # Precompute fallback tables for sparse/empty matchup rows.
         self._build_fallbacks()
@@ -319,7 +344,7 @@ class GPUMatchSimulator:
     # ------------------------------------------------------------------
     def _simulate_innings(self, n_sims, bat_idx, bowl_idx, innings, max_overs, target,
                           chase_target=None, draw_break=None, budget=450, overs_before=None,
-                          over_cap=None):
+                          over_cap=None, declare_ctx=None):
         """Simulate one innings for every active match in parallel.
 
         Parameters
@@ -342,6 +367,12 @@ class GPUMatchSimulator:
             Per-simulation maximum overs available for this innings, i.e.
             ``budget - overs used in earlier innings``. Enforces the shared
             whole-match budget (``while matchover < 450`` in ``tm.testmatch``).
+        declare_ctx : tuple (position, own_prior, opp_prior) or None
+            Enables the data-calibrated declaration model for this innings
+            (see ``declaration_model``): at each over boundary the state
+            ``(innings position, lead bin, remaining-overs bin)`` selects a
+            per-over declaration hazard, and each active sim samples
+            Bernoulli(h); a fire ends the innings like an all-out would.
 
         Returns ``(score, wkts, overs)`` arrays of shape (N,).
         """
@@ -369,15 +400,15 @@ class GPUMatchSimulator:
                 if not bool(cp.any(active)):
                     break
 
-            # Over-boundary break conditions (multi-day formats): mirror the
-            # checks tm.testmatch performs before each over is bowled.
+            # Over-boundary break condition (multi-day formats): mirror the
+            # check tm.testmatch performs before each over is bowled. The
+            # fourth-innings chase is checked per ball instead (see below),
+            # so the innings ends on the winning run.
             if draw_break is not None:
                 remaining = budget - overs_before - over
                 if bool(cp.any(active & remaining > 0)):
                     rr = (score + draw_break) / cp.where(remaining > 0, remaining, 1)
                     active &= ~(active & (rr > 4.0))
-            if chase_target is not None:
-                active &= ~(active & (score > chase_target))
 
             over_idx = over if over < n_over_axis else n_over_axis - 1
             wicketP_row = self._gather_with_fallback(
@@ -407,11 +438,40 @@ class GPUMatchSimulator:
                     extras_sample = self.sample_categorical(extrasP_row, cp)[not_out]
                     score[not_out] += (runs_sample + extras_sample).astype(cp.float32)
 
-                # Termination: all out, or target reached on a chase.
+                # Termination: all out, or target/chase passed on this ball.
+                active &= (wkts < 10)
                 if target is not None:
-                    active &= (wkts < 10) & (score < target)
-                else:
-                    active &= (wkts < 10)
+                    active &= (score < target)
+                if chase_target is not None:
+                    active &= ~(score > chase_target)
+
+            # ---- Data-calibrated declaration check (multi-day) ------------
+            # Over boundary after this over: ``over + 1`` overs have been bowled
+            # in this innings. Each active sim samples Bernoulli(h) for its state
+            # (innings position, lead bin, remaining-overs bin) from the shipped
+            # hazard table; a fire ends the innings here.
+            if self.declare_H is not None and declare_ctx is not None:
+                pos, own_prior, opp_prior = declare_ctx
+                H = self.declare_H
+                n_lb, n_ob = H.shape[1], H.shape[2]
+                lead = own_prior + score - opp_prior
+                lb = cp.minimum(
+                    cp.maximum(cp.floor(lead / self._lead_w), 0),
+                    n_lb - 1).astype(cp.int32)
+                rem = budget - overs_before - (over + 1)
+                ob = cp.minimum(
+                    cp.maximum(cp.floor(rem / self._overs_w), 0),
+                    n_ob - 1).astype(cp.int32)
+                h = H[pos][lb, ob]
+                # Guard: a trailing side (negative lead) never declares. The
+                # table bins negative leads into lead-bin 0 (the 0-49-lead
+                # bin) at build time, and the training data contains no real
+                # trailing declarations, so bin 0's small-lead hazard must
+                # not fire for trailing sims.
+                h = cp.where(lead < 0, 0.0, h)
+                fire = active & (cp.random.rand(n_sims) < h)
+                if bool(cp.any(fire)):
+                    active &= ~fire
 
         overs = balls / 6.0
         return score, wkts, overs
@@ -552,7 +612,10 @@ class GPUMatchSimulator:
           shared across all four innings.
         * Third innings breaks early on the run-rate heuristic
           ``(I3 + I1 - I2) / (450 - matchover) > 4`` (drifting towards a draw).
-        * Fourth-innings chase ends when ``score > I1 + I3 - I2``.
+        * Fourth-innings chase ends when ``score > I1 + I3 - I2``. If that
+          target is negative (``I1 + I3 < I2``, the chasing side already leads
+          after three innings) there is nothing to chase: the fourth innings is
+          recorded as not bowled and the match ends as a chasing-side win.
         * Winner: chasing side higher total -> chasing side wins; first-innings
           side higher total and fourth innings not all out -> "Draw"; higher
           total and fourth innings all out -> side batting first wins; equal ->
@@ -573,6 +636,14 @@ class GPUMatchSimulator:
         (bat3, bowl3, team3_name) = positions[2]
         (bat4, bowl4, team4_name) = positions[3]
 
+        # Declaration-model contexts (None unless the model is enabled): lead
+        # semantics per innings position (see ``declaration_model``).
+        if self.declare_H is not None:
+            zero = self._to_device(cp.zeros(n_sims, dtype=cp.float32))
+            ctx1 = (0, zero, zero)          # position 1: lead = own score
+        else:
+            ctx1 = None
+
         # Raw 1-based innings labels for table indexing (data is 1-based).
         lab = self.innings_values
         def label(k):
@@ -581,7 +652,16 @@ class GPUMatchSimulator:
         # Innings 1 (first-batting side): set, no target.
         score1, wkts1, overs1 = self._simulate_innings(
             n_sims, bat1, bowl1, innings=label(0),
-            max_overs=budget, target=None)
+            max_overs=budget, target=None, declare_ctx=ctx1)
+
+        if self.declare_H is not None:
+            ctx2 = (1, zero, score1)        # position 2: lead = own - I1
+        else:
+            ctx2 = None
+
+        # Overs bowled before innings 2 (the match clock the declaration
+        # hazard is calibrated on: remaining = budget - match overs so far).
+        overs_before_2 = self._to_numpy(overs1).astype(np.int64)
 
         # Innings 2 (second-batting side): set, no target (multi-day: no chase
         # in innings 2). Shared budget: only the overs left after innings 1 are
@@ -589,7 +669,9 @@ class GPUMatchSimulator:
         score2, wkts2, overs2 = self._simulate_innings(
             n_sims, bat2, bowl2, innings=label(1),
             max_overs=budget, target=None,
-            over_cap=self._to_device(cp.asarray(budget - self._to_numpy(overs1).astype(np.int64))))
+            overs_before=self._to_device(cp.asarray(overs_before_2)),
+            over_cap=self._to_device(cp.asarray(budget - overs_before_2)),
+            declare_ctx=ctx2)
 
         # Overs bowled so far (per sim) for the run-rate denominator.
         overs_before_3 = self._to_numpy(overs1).astype(np.int64) + \
@@ -599,13 +681,18 @@ class GPUMatchSimulator:
         # innings ends at an over boundary once (I3 + I1 - I2) / (450 - matchover) > 4.
         draw_break = (self._to_numpy(score1).astype(np.float64)
                       - self._to_numpy(score2).astype(np.float64))
+        if self.declare_H is not None:
+            ctx3 = (2, score1, score2)      # position 3: lead = I1 + own - I2
+        else:
+            ctx3 = None
         score3, wkts3, overs3 = self._simulate_innings(
             n_sims, bat3, bowl3, innings=label(2),
             max_overs=budget, target=None,
             draw_break=self._to_device(cp.asarray(draw_break)),
             budget=budget,
             overs_before=self._to_device(cp.asarray(overs_before_3)),
-            over_cap=self._to_device(cp.asarray(budget - overs_before_3)))
+            over_cap=self._to_device(cp.asarray(budget - overs_before_3)),
+            declare_ctx=ctx3)
 
         # Innings 4 (team B): chase target I1 + I3 - I2; ends when score > target.
         s1_np = self._to_numpy(score1).astype(np.float64)
@@ -615,12 +702,20 @@ class GPUMatchSimulator:
         overs_before_4 = (self._to_numpy(overs1).astype(np.int64) +
                           self._to_numpy(overs2).astype(np.int64) +
                           self._to_numpy(overs3).astype(np.int64))
+        if self.declare_H is not None:
+            ctx4 = (3, score2,
+                    self._to_device(cp.asarray(
+                        self._to_numpy(score1) + self._to_numpy(score3))))
+        else:
+            ctx4 = None
         score4, wkts4, overs4 = self._simulate_innings(
             n_sims, bat4, bowl4, innings=label(3),
             max_overs=budget, target=None,
             chase_target=self._to_device(cp.asarray(chase_target)),
             budget=budget,
-            over_cap=self._to_device(cp.asarray(budget - overs_before_4)))
+            overs_before=self._to_device(cp.asarray(overs_before_4)),
+            over_cap=self._to_device(cp.asarray(budget - overs_before_4)),
+            declare_ctx=ctx4)
 
         # ---- Winner determination (mirrors tm.testmatch) ----
         S1 = self._to_numpy(score1).astype(np.int64)
@@ -628,6 +723,15 @@ class GPUMatchSimulator:
         S3 = self._to_numpy(score3).astype(np.int64)
         S4 = self._to_numpy(score4).astype(np.int64)
         W4 = self._to_numpy(wkts4).astype(np.int64)
+
+        # Negative chase target: the chasing side already leads on aggregate
+        # after three innings (I1 + I3 < I2), so there is nothing to chase and
+        # the match is already decided. Record the fourth innings as not bowled
+        # (score/wickets/overs = 0) so every engine agrees on the outcome.
+        nothing_to_chase = chase_target < 0
+        if bool(np.any(nothing_to_chase)):
+            S4[nothing_to_chase] = 0
+            W4[nothing_to_chase] = 0
 
         first_total = S1 + S3
         second_total = S2 + S4
@@ -641,6 +745,8 @@ class GPUMatchSimulator:
         O2 = self._to_numpy(overs2)
         O3 = self._to_numpy(overs3)
         O4 = self._to_numpy(overs4)
+        if bool(np.any(nothing_to_chase)):
+            O4[nothing_to_chase] = 0.0
         W1 = self._to_numpy(wkts1).astype(np.int64)
         W2 = self._to_numpy(wkts2).astype(np.int64)
         W3 = self._to_numpy(wkts3).astype(np.int64)
@@ -849,21 +955,30 @@ def _simulate_all(wicketP, scoreP, extrasP, wicketP_fb, scoreP_fb, extrasP_fb,
 @njit(cache=True, inline="always")
 def _sim_innings_md(wicketP, scoreP, extrasP, wicketP_fb, scoreP_fb, extrasP_fb,
                     bat, bowl, innings, max_overs, over_cap, budget, overs_before,
-                    chase_target, rr_add, has_rr, state):
+                    chase_target, rr_add, has_rr,
+                    H, use_declare, decl_pos, own_prior, opp_prior,
+                    lead_w, overs_w, state):
     """Simulate one innings of a multi-day match for a single match.
 
     Multi-day variant of ``_sim_innings`` implementing the shared whole-match
-    over budget and the end-of-innings heuristics. All break conditions are
-    checked at over boundaries,
-    before the over is bowled (mirroring the GPU engine):
+    over budget and the end-of-innings heuristics. The ``over_cap`` and
+    run-rate break conditions are checked at over boundaries, before the over
+    is bowled (mirroring the GPU engine); the fourth-innings chase is checked
+    per ball, so the innings ends the instant the winning run is scored:
 
     * ``over_cap``: maximum overs available for this innings
       (``budget - overs used in earlier innings``); -1 means unlimited.
     * ``has_rr``/``rr_add``/``budget``/``overs_before``: third-innings
       run-rate break — the innings ends once
       ``(score + rr_add) / (budget - overs_before - over) > 4``.
-    * ``chase_target``: fourth-innings chase — the innings ends once
-      ``score > chase_target``; -1 means no chase.
+    * ``chase_target``: fourth-innings chase — the innings ends on the ball
+      where ``score > chase_target``; -1 means no chase.
+    * ``H`` / ``use_declare`` / ``decl_pos`` / ``own_prior`` /
+      ``opp_prior`` / ``lead_w`` / ``overs_w``: data-calibrated declaration
+      model (``declaration_model``) — at each over boundary the state
+      ``(decl_pos, lead bin, remaining-overs bin)`` selects a per-over
+      declaration hazard ``H[decl_pos, lb, ob]``; a Bernoulli hit ends the
+      innings. ``use_declare`` = 0 disables the model entirely (no RNG draws).
 
     The probability tables' over axis may be shorter than ``max_overs`` (e.g. a
     450-over budget against a ~200-over axis); lookups are clamped to the last
@@ -885,7 +1000,9 @@ def _sim_innings_md(wicketP, scoreP, extrasP, wicketP_fb, scoreP_fb, extrasP_fb,
             remaining = budget - overs_before - over
             if remaining > 0 and (score + rr_add) / remaining > 4.0:
                 break
-        if chase_target >= 0 and score > chase_target:  # chase completed
+        # Over-boundary chase check: exits the over loop once the per-ball
+        # check below has ended the chase mid-over (mirrors _sim_innings).
+        if chase_target >= 0 and score > chase_target:  # chase already won
             break
 
         o_idx = over if over < n_over else n_over - 1
@@ -922,13 +1039,43 @@ def _sim_innings_md(wicketP, scoreP, extrasP, wicketP_fb, scoreP_fb, extrasP_fb,
                 e, state = _sample(state, er)
                 score += float(r) + float(e)
 
+            if chase_target >= 0 and score > chase_target:  # chase won on this ball
+                break
+
+        # ---- Data-calibrated declaration check (over boundary) ------------
+        # After this over, ``over + 1`` overs have been bowled in this innings;
+        # sample Bernoulli(h) for the state (position, lead bin, overs bin).
+        if use_declare == 1:
+            lead = own_prior + score - opp_prior
+            trailing = lead < 0.0
+            if trailing:
+                lead = 0.0
+            lb = int(lead / lead_w)
+            n_lb = H.shape[1]
+            if lb >= n_lb:
+                lb = n_lb - 1
+            rem = budget - overs_before - (over + 1)
+            if rem < 0:
+                rem = 0
+            ob = int(rem / overs_w)
+            n_ob = H.shape[2]
+            if ob >= n_ob:
+                ob = n_ob - 1
+            u, state = _lcg_next(state)
+            # Guard: a trailing side (negative lead) never declares; the bin
+            # clamp above only keeps the table lookup in range. The training
+            # data contains no real trailing declarations.
+            if not trailing and u < H[decl_pos, lb, ob]:
+                break
+
     return score, wkts, balls, state
 
 
 @njit(parallel=True, cache=True)
 def _simulate_all_multiday(wicketP, scoreP, extrasP, wicketP_fb, scoreP_fb,
                            extrasP_fb, id_a, id_b, innings_values, budget,
-                           n_sims, seed, order_ids, use_order):
+                           n_sims, seed, order_ids, use_order,
+                           H, use_declare, lead_w, overs_w):
     """Run ``n_sims`` multi-day matches (4 innings, shared over budget).
 
     ``innings_values`` holds the four raw (1-based) innings table labels.
@@ -936,6 +1083,8 @@ def _simulate_all_multiday(wicketP, scoreP, extrasP, wicketP_fb, scoreP_fb,
     is 1 the batting order is fixed to ``order_ids`` (one entry per innings,
     used as given); otherwise a per-simulation toss decides it. ``BAT`` (n_sims x 4) records the batting
     team id of each innings so the caller can label the innings.
+    ``H``/``use_declare``/``lead_w``/``overs_w`` thread the declaration model
+    through to ``_sim_innings_md`` (``use_declare`` = 0 disables it).
     """
     S1 = np.zeros(n_sims)
     W1 = np.zeros(n_sims)
@@ -974,20 +1123,24 @@ def _simulate_all_multiday(wicketP, scoreP, extrasP, wicketP_fb, scoreP_fb,
         BAT[i, 3] = b4
 
         # Innings 1 (first-batting side): set, no over cap beyond the loop.
+        # Declaration position 1: lead = own score (own_prior = opp_prior = 0).
         sc1, wk1, bl1, state = _sim_innings_md(
             wicketP, scoreP, extrasP, wicketP_fb, scoreP_fb, extrasP_fb,
             b1, id_a + id_b - b1, innings_values[0], budget,
-            -1, budget, 0, -1.0, 0.0, 0, state)
+            -1, budget, 0, -1.0, 0.0, 0,
+            H, use_declare, 0, 0.0, 0.0, lead_w, overs_w, state)
         S1[i] = sc1
         W1[i] = wk1
         O1[i] = bl1 / 6.0
 
         # Innings 2 (second-batting side): set, capped by the shared budget.
         c1 = bl1 // 6                                      # completed overs
+        # Declaration position 2: lead = own - I1 (own_prior = 0, opp_prior = S1).
         sc2, wk2, bl2, state = _sim_innings_md(
             wicketP, scoreP, extrasP, wicketP_fb, scoreP_fb, extrasP_fb,
             b2, id_a + id_b - b2, innings_values[1], budget,
-            budget - c1, budget, c1, -1.0, 0.0, 0, state)
+            budget - c1, budget, c1, -1.0, 0.0, 0,
+            H, use_declare, 1, 0.0, sc1, lead_w, overs_w, state)
         S2[i] = sc2
         W2[i] = wk2
         O2[i] = bl2 / 6.0
@@ -995,11 +1148,13 @@ def _simulate_all_multiday(wicketP, scoreP, extrasP, wicketP_fb, scoreP_fb,
         # Innings 3 (first-batting side again): run-rate break heuristic.
         c2 = bl2 // 6
         before3 = c1 + c2
+        # Declaration position 3: lead = I1 + own - I2.
         sc3, wk3, bl3, state = _sim_innings_md(
             wicketP, scoreP, extrasP, wicketP_fb, scoreP_fb, extrasP_fb,
             b3, id_a + id_b - b3, innings_values[2], budget,
             budget - before3, budget, before3,
-            -1.0, sc1 - sc2, 1, state)
+            -1.0, sc1 - sc2, 1,
+            H, use_declare, 2, sc1, sc2, lead_w, overs_w, state)
         S3[i] = sc3
         W3[i] = wk3
         O3[i] = bl3 / 6.0
@@ -1007,14 +1162,28 @@ def _simulate_all_multiday(wicketP, scoreP, extrasP, wicketP_fb, scoreP_fb,
         # Innings 4 (second-batting side): chase target I1 + I3 - I2.
         c3 = bl3 // 6
         before4 = before3 + c3
-        sc4, wk4, bl4, state = _sim_innings_md(
-            wicketP, scoreP, extrasP, wicketP_fb, scoreP_fb, extrasP_fb,
-            b4, id_a + id_b - b4, innings_values[3], budget,
-            budget - before4, budget, before4,
-            sc1 + sc3 - sc2, 0.0, 0, state)
-        S4[i] = sc4
-        W4[i] = wk4
-        O4[i] = bl4 / 6.0
+        ct4 = sc1 + sc3 - sc2
+        if ct4 < 0:
+            # Nothing to chase: the chasing side already leads on aggregate
+            # after three innings, so the match is decided — the fourth innings
+            # is not bowled (mirrors the GPU and player engines).
+            S4[i] = 0.0
+            W4[i] = 0
+            O4[i] = 0.0
+        else:
+            # Declaration position 4: lead = I2 + own - (I1 + I3). (In the
+            # training data position 4 never declares: the fourth innings is
+            # always a chase, so its hazard rows are all zero.)
+            sc4, wk4, bl4, state = _sim_innings_md(
+                wicketP, scoreP, extrasP, wicketP_fb, scoreP_fb, extrasP_fb,
+                b4, id_a + id_b - b4, innings_values[3], budget,
+                budget - before4, budget, before4,
+                ct4, 0.0, 0,
+                H, use_declare, 3, sc2, sc1 + sc3, lead_w, overs_w,
+                state)
+            S4[i] = sc4
+            W4[i] = wk4
+            O4[i] = bl4 / 6.0
 
     return S1, W1, O1, S2, W2, O2, S3, W3, O3, S4, W4, O4, BAT
 
@@ -1031,7 +1200,7 @@ class NumbaMatchSimulator:
     """
 
     def __init__(self, wicketP, scoreP, extrasP, team_ids, id_teams,
-                 overs_map=None, innings_values=None):
+                 overs_map=None, innings_values=None, declare_model=False):
         if not _HAS_NUMBA:
             raise ImportError(
                 "NumbaMatchSimulator requires Numba. Install it with "
@@ -1063,6 +1232,20 @@ class NumbaMatchSimulator:
         self.wicketP_fb = self._normalise(self.wicketP.sum(axis=0))   # (n_innings, n_teams, n_teams, K)
         self.scoreP_fb = self._normalise(self.scoreP.sum(axis=0))     # (n_innings, n_teams, n_teams, K)
         self.extrasP_fb = self._normalise(self.extrasP.sum(axis=0))   # (n_innings, n_teams, K)
+
+        # ---- Data-calibrated declaration model (multi-day formats) --------
+        # (4, 12, 9) per-over declaration hazard on the fixed grid (see
+        # ``declaration_model``). ``_use_declare`` = 0 disables the model
+        # entirely (the kernels then behave exactly as before).
+        self.declare_H = np.zeros(_DECL_TABLE_SHAPE, dtype=np.float64)
+        self._use_declare = 0
+        self._lead_w = float(LEAD_BIN_WIDTH)
+        self._overs_w = float(OVERS_BIN_WIDTH)
+        if declare_model:
+            h = load_hazard()
+            if h is not None:
+                self.declare_H = np.ascontiguousarray(h, dtype=np.float64)
+                self._use_declare = 1
 
     @staticmethod
     def _to_numpy(t):
@@ -1165,7 +1348,9 @@ class NumbaMatchSimulator:
         whole-match over budget (``overs_map[matchtype]``, default 450), the
         third-innings run-rate break heuristic
         ``(I3 + I1 - I2) / (450 - matchover) > 4``, the fourth-innings chase
-        ``I1 + I3 - I2``, and "Draw"/"Tie" outcomes.
+        ``I1 + I3 - I2`` (a negative target means there is nothing to chase —
+        the fourth innings is recorded as not bowled and the chasing side wins),
+        and "Draw"/"Tie" outcomes.
         """
         budget = int(self.overs_map.get(matchtype, 450))
         id_a = int(self.team_ids[team_a])
@@ -1192,6 +1377,8 @@ class NumbaMatchSimulator:
             self.wicketP_fb, self.scoreP_fb, self.extrasP_fb,
             id_a, id_b, innings_labels, budget, n_sims, seed,
             order_ids, use_order,
+            self.declare_H, self._use_declare,
+            self._lead_w, self._overs_w,
         )
 
         # Map each innings' batting team id to its name (vectorised).

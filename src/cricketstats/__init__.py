@@ -18,8 +18,12 @@ Submodules:
   bowler).
 * ``run_gpu_sim`` / ``run_player_sim`` — CLI / notebook entry points for the
   team-based and player-based simulations.
+* ``declaration_model`` — data-calibrated per-over declaration hazard table
+  for multi-day matches (see ``build_declaration_table`` / the shipped pickle
+  ``cricketstats/data/declaration_table.pkl``).
 """
 
-from cricketstats import (cricketstats, gpu_matchsim, player_gpu_matchsim,
-                          playerindexing, prob_tables, run_gpu_sim,
-                          run_player_sim, statsprocessor)
+from cricketstats import (build_declaration_table, cricketstats,
+                          declaration_model, gpu_matchsim,
+                          player_gpu_matchsim, playerindexing, prob_tables,
+                          run_gpu_sim, run_player_sim, statsprocessor)

@@ -12,6 +12,10 @@ Team-level tables (``build_team_tables``):
     wicketP[over][bat_team][bowl_team] -> [NotOut, Out] probabilities
     scoreP [over][bat_team][bowl_team] -> [0..6 runs] probabilities
     extrasP[over][bowl_team]          -> [0..5 extras] probabilities
+    Cells combine each team's marginal quality (all balls faced / bowled
+    against ANY opponent) via a lift composition against the global rate,
+    so no cell depends on sparse head-to-head history (see
+    ``TEAM_PRIOR_BALLS``).
 
 Player-level tables (``build_player_tables``):
     wicketBatterP[batter]        -> [NotOut, Out] probabilities
@@ -77,6 +81,21 @@ BATTER_BF_EDGES = tuple(range(6, 103, 6))  # (6, 12, ..., 96, 102)
 # the catch-all for the 121st over onwards (i.e. the whole-history row).
 # Cut points fall on multiples of 4.
 BOWLER_OVER_EDGES = tuple(range(4, 121, 4))  # (4, 8, ..., 116, 120)
+
+# ---------------------------------------------------------------------------
+# Team-table smoothing prior
+# ---------------------------------------------------------------------------
+# Team cells are estimated from each team's *marginal* quality (all balls the
+# team has faced / bowled against any opponent), combined multiplicatively --
+# see ``build_team_tables``.  Each marginal is mixed with a pseudo-count prior
+# of ``TEAM_PRIOR_BALLS`` virtual balls spread over the global rate for that
+# (over, innings) bin, so a team with ``n`` real balls in a bin carries weight
+# ``n / (n + TEAM_PRIOR_BALLS)`` on its own empirical rate and the remainder
+# on the global rate.  This keeps thin bins (a team that barely batted/bowled
+# in a given over) near the population average instead of letting one or two
+# deliveries dominate, and -- because the prior is never zero -- guarantees
+# every cell is non-empty, so the simulators' uniform last-resort never fires.
+TEAM_PRIOR_BALLS = 5.0
 
 
 def state_bin_index(values, edges):
@@ -284,10 +303,18 @@ class ProbTableBuilder:
     ):
         """Build conditional probability tables on GPU.
 
-        Uses a single flattened `bincount` per table type to avoid many
-        masked passes over the data. The composite index encodes
-        `(over, innings, bat_team, bowl_team)` into one integer so that
-        all rows of the target tensor are filled in one kernel launch.
+        Team cells are estimated with a **separable (marginal) model**: each
+        team's batting-side distribution pools ALL balls it has faced and its
+        bowling-side distribution ALL balls it has bowled, against any
+        opponent, and the ``(bat, bowl)`` cell is the lift composition of the
+        two marginals against the global rate for that (over, innings) bin
+        (pseudo-count smoothed, see ``TEAM_PRIOR_BALLS``).  This avoids the
+        sparsity of conditioning on the exact team pair -- head-to-head
+        history between two sides is usually a single match, which left most
+        cells empty and collapsed simulations to the uniform last resort.
+
+        Uses a small number of flattened `bincount` passes per table type to
+        avoid many masked passes over the data.
 
         Parameters
         ----------
@@ -357,26 +384,135 @@ class ProbTableBuilder:
             score    = score[keep]
             extras   = extras[keep]
 
-        # Composite index for wicket table: (over, innings, bat, bowl) -> outcome
-        idx_w = (((((over_i * n_inn_axis + innings) * n_teams + bat) * n_teams + bowl) * 2) + out_enc)
-        counts_w = cp.bincount(idx_w, minlength=max_over * n_inn_axis * n_teams * n_teams * 2)
-        wicketP = counts_w.reshape(max_over, n_inn_axis, n_teams, n_teams, 2).astype(cp.float32)
+        # ---- Separable (marginal) model -----------------------------------
+        #
+        # Every cell P(outcome | over, innings, bat_team, bowl_team) is
+        # estimated from each team's OVERALL quality against ALL opponents,
+        # not just the (usually tiny) head-to-head history between the two
+        # teams of the simulated matchup.  For each (over, innings) bin:
+        #
+        #   pg    global outcome distribution   (all balls in the bin)
+        #   pb[t] batting-side distribution     (all balls team t has faced)
+        #   pw[t] bowling-side distribution     (all balls team t has bowled)
+        #
+        # and the pair cell is the lift composition of the two marginals
+        # against the global baseline -- the same combination the player
+        # simulator applies to batter x bowler rows:
+        #
+        #   P_cell = pb[bat] * pw[bowl] / pg      (renormalised per cell)
+        #
+        # Each marginal mixes the team's raw histogram with
+        # ``TEAM_PRIOR_BALLS`` pseudo-balls spread over ``pg`` before
+        # normalising, so thin bins shrink toward the global rate.  Bins with
+        # no balls at all fall back to the innings-pooled global distribution
+        # (uniform when the innings label was never batted), which makes
+        # every cell a valid distribution -- no empty cells, so the engines'
+        # uniform last-resort (a 50% wicket-per-ball collapse when head-to-head
+        # cells are empty) never fires.
 
-        # Composite index for score table: (over, innings, bat, bowl) -> run bin
-        idx_s = (((((over_i * n_inn_axis + innings) * n_teams + bat) * n_teams + bowl) * score_bins) + score)
-        counts_s = cp.bincount(idx_s, minlength=max_over * n_inn_axis * n_teams * n_teams * score_bins)
-        scoreP = counts_s.reshape(max_over, n_inn_axis, n_teams, n_teams, score_bins).astype(cp.float32)
+        def _counts(hist_idx, minlength):
+            """Flattened bincount -> host-memory float64 counts array."""
+            return self._to_numpy(
+                cp.bincount(hist_idx, minlength=minlength)).astype(np.float64)
 
-        # Composite index for extras table: (over, innings, bowl) -> extras bin
-        idx_e = (((((over_i * n_inn_axis + innings) * n_teams + bowl) * extras_bins) + extras))
-        counts_e = cp.bincount(idx_e, minlength=max_over * n_inn_axis * n_teams * extras_bins)
-        extrasP = counts_e.reshape(max_over, n_inn_axis, n_teams, extras_bins).astype(cp.float32)
+        def _glob_dist(g):
+            """(n_over, n_inn, K) global outcome distribution per bin.
 
-        # Normalise each row to sum to 1 (rows with zero count stay zero;
-        # the simulator should fall back to innings-level tables for those).
-        self._normalise_rows(wicketP)
-        self._normalise_rows(scoreP)
-        self._normalise_rows(extrasP)
+            ``g`` holds raw per-bin counts.  Bins with no balls fall back to
+            the innings-pooled distribution over all overs; innings labels
+            with no balls anywhere fall back to uniform, so the result is
+            always a valid distribution.
+            """
+            tot = g.sum(axis=-1, keepdims=True)                    # (O, I, 1)
+            pooled = g.sum(axis=0, keepdims=True)                  # (1, I, K)
+            ptot = pooled.sum(axis=-1, keepdims=True)              # (1, I, 1)
+            K = g.shape[-1]
+            uniform = np.full((1, g.shape[1], K), 1.0 / K)
+            pooled_d = np.where(ptot > 0,
+                                pooled / np.where(ptot > 0, ptot, 1.0),
+                                uniform)
+            return np.where(tot > 0,
+                            g / np.where(tot > 0, tot, 1.0),
+                            pooled_d)
+
+        def _marginal_dist(counts, g_dist):
+            """(n_over, n_inn, n_teams, K) smoothed per-team marginals.
+
+            Each team's raw histogram is mixed with ``TEAM_PRIOR_BALLS``
+            pseudo-balls spread over the bin's global distribution ``g_dist``
+            and then normalised, so a team with ``n`` balls in a bin sits
+            between its empirical rate and the global rate with weight
+            ``n / (n + TEAM_PRIOR_BALLS)``.
+            """
+            mixed = counts + TEAM_PRIOR_BALLS * g_dist[:, :, None, :]
+            tot = mixed.sum(axis=-1, keepdims=True)
+            return mixed / np.where(tot > 0, tot, 1.0)
+
+        def _compose(pb, pw, pg):
+            """Lift composition ``pb * pw / pg`` renormalised per cell.
+
+            ``pb``/``pw``/``pg`` are distributions over the last axis; the
+            composition is element-wise over the (bat, bowl) team pair.  A
+            team's raw histogram is supported only where the global bin
+            histogram is (its balls are a subset of the bin's balls), so
+            ``pb * pw > 0`` implies ``pg > 0``; the division is guarded
+            regardless, and each cell is renormalised to sum to 1.
+            """
+            safe = np.where(pg > 0, pg, 1.0)
+            cell = (pb[:, :, :, None, :] * pw[:, :, None, :, :]
+                    / safe[:, :, None, None, :])
+            tot = cell.sum(axis=-1, keepdims=True)
+            return cell / np.where(tot > 0, tot, 1.0)
+
+        # Global baseline per (over, innings) bin.
+        g_w = _counts((((over_i * n_inn_axis + innings) * 2) + out_enc),
+                      max_over * n_inn_axis * 2)
+        g_w = g_w.reshape(max_over, n_inn_axis, 2)
+        g_s = _counts((((over_i * n_inn_axis + innings) * score_bins) + score),
+                      max_over * n_inn_axis * score_bins)
+        g_s = g_s.reshape(max_over, n_inn_axis, score_bins)
+        g_e = _counts((((over_i * n_inn_axis + innings) * extras_bins) + extras),
+                      max_over * n_inn_axis * extras_bins)
+        g_e = g_e.reshape(max_over, n_inn_axis, extras_bins)
+
+        # Batting-side marginals: balls FACED by each team (all opponents).
+        b_w = _counts(((((over_i * n_inn_axis + innings) * n_teams + bat) * 2)
+                       + out_enc),
+                      max_over * n_inn_axis * n_teams * 2)
+        b_w = b_w.reshape(max_over, n_inn_axis, n_teams, 2)
+        b_s = _counts(((((over_i * n_inn_axis + innings) * n_teams + bat)
+                        * score_bins) + score),
+                      max_over * n_inn_axis * n_teams * score_bins)
+        b_s = b_s.reshape(max_over, n_inn_axis, n_teams, score_bins)
+
+        # Bowling-side marginals: balls BOWLED by each team (all opponents).
+        w_w = _counts(((((over_i * n_inn_axis + innings) * n_teams + bowl) * 2)
+                       + out_enc),
+                      max_over * n_inn_axis * n_teams * 2)
+        w_w = w_w.reshape(max_over, n_inn_axis, n_teams, 2)
+        w_s = _counts(((((over_i * n_inn_axis + innings) * n_teams + bowl)
+                        * score_bins) + score),
+                      max_over * n_inn_axis * n_teams * score_bins)
+        w_s = w_s.reshape(max_over, n_inn_axis, n_teams, score_bins)
+        w_e = _counts(((((over_i * n_inn_axis + innings) * n_teams + bowl)
+                        * extras_bins) + extras),
+                      max_over * n_inn_axis * n_teams * extras_bins)
+        w_e = w_e.reshape(max_over, n_inn_axis, n_teams, extras_bins)
+
+        # Smoothed distributions, then the pair cells.
+        pg_w, pg_s, pg_e = _glob_dist(g_w), _glob_dist(g_s), _glob_dist(g_e)
+        pb_w, pw_w = _marginal_dist(b_w, pg_w), _marginal_dist(w_w, pg_w)
+        pb_s, pw_s = _marginal_dist(b_s, pg_s), _marginal_dist(w_s, pg_s)
+        # extrasP has no batting-team dimension (extras are not attributable
+        # to a batter), so its cells are just the bowling team's smoothed
+        # marginal -- the same shrinkage-toward-global treatment.
+        pe_e = _marginal_dist(w_e, pg_e)
+
+        wicketP = self._to_device_arr(
+            _compose(pb_w, pw_w, pg_w).astype(np.float32))
+        scoreP = self._to_device_arr(
+            _compose(pb_s, pw_s, pg_s).astype(np.float32))
+        extrasP = self._to_device_arr(pe_e.astype(np.float32))
 
         self.wicketP = wicketP
         self.scoreP  = scoreP

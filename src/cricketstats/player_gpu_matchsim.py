@@ -99,15 +99,23 @@ except ImportError:  # pragma: no cover
     prange = range
 
 
-def _get_backend(use_gpu=True):
-    """Return CuPy if available (and requested), else NumPy."""
-    if use_gpu:
-        try:
-            import cupy as cp  # noqa: F401
-            return cp
-        except ImportError:
-            pass
-    return np
+def _require_cupy():
+    """Import and return CuPy, raising a clear error if it is unavailable.
+
+    There is deliberately no NumPy fallback: ``PlayerGPUMatchSimulator`` is
+    the GPU (CuPy) engine. For CPU simulation use
+    ``NumbaPlayerMatchSimulator``.
+    """
+    try:
+        import cupy as cp
+    except ImportError as exc:
+        raise ImportError(
+            "PlayerGPUMatchSimulator requires CuPy (GPU). Install a CuPy "
+            "build matching your CUDA/ROCm setup (e.g. `pip install "
+            "cupy-cuda12x`), or construct NumbaPlayerMatchSimulator instead "
+            "to run on the CPU with Numba."
+        ) from exc
+    return cp
 
 
 class PlayerGPUMatchSimulator:
@@ -129,7 +137,9 @@ class PlayerGPUMatchSimulator:
     overs_map : dict, optional
         ``matchtype -> overs``, same meaning as in ``GPUMatchSimulator``.
     use_gpu : bool
-        Use CuPy when available; otherwise fall back to NumPy.
+        Must be True: this class is the GPU (CuPy) engine and requires CuPy
+        (a clear ImportError is raised if it is unavailable). For CPU
+        simulation construct ``NumbaPlayerMatchSimulator`` instead.
     declare_model : bool
         Enable the data-calibrated declaration model for multi-day formats
         (``declaration_model.py``): each over boundary of a multi-day innings
@@ -143,12 +153,17 @@ class PlayerGPUMatchSimulator:
     def __init__(self, player_tables, team_ids, id_teams,
                  overs_map=None, use_gpu=True, composition="lift",
                  declare_model=False):
-        self.cp = _get_backend(use_gpu)
+        if not use_gpu:
+            raise ValueError(
+                "PlayerGPUMatchSimulator is the GPU (CuPy) engine. For CPU "
+                "simulation use NumbaPlayerMatchSimulator instead."
+            )
+        self.cp = _require_cupy()
         self.team_ids = team_ids
         self.id_teams = list(id_teams)
         self.n_teams = len(self.id_teams)
 
-        # Move the marginal tables onto the active backend.
+        # Move the marginal tables onto the GPU.
         self.wicketBatterP = self._to_device(player_tables["wicketBatterP"])
         self.wicketBowlerP = self._to_device(player_tables["wicketBowlerP"])
         self.scoreBatterP = self._to_device(player_tables["scoreBatterP"])
@@ -237,9 +252,7 @@ class PlayerGPUMatchSimulator:
             # any of its mixture rows (possibly over-state-sliced) is positive.
             _mw = np.asarray(self._to_numpy(self.mix_wicketP), dtype=float)
             flag = _mw.reshape(_mw.shape[0], -1).sum(axis=1) > 0
-            self.mix_flag = self._to_device(
-                np.asarray(flag, dtype=bool) if self.cp is np
-                else self.cp.asarray(np.asarray(flag, dtype=bool)))
+            self.mix_flag = self._to_device(np.asarray(flag, dtype=bool))
         else:
             self.mix_wicketP = self.mix_scoreP = self.mix_extrasP = None
 
@@ -278,11 +291,7 @@ class PlayerGPUMatchSimulator:
     # Device handling
     # ------------------------------------------------------------------
     def _to_device(self, t):
-        """Return ``t`` as an array on the active backend (CuPy or NumPy)."""
-        if self.cp is np:
-            if hasattr(t, "get"):
-                t = t.get()
-            return np.asarray(t)
+        """Return ``t`` as a CuPy array on the GPU."""
         return self.cp.asarray(t)
 
     def _to_numpy(self, t):
@@ -334,8 +343,7 @@ class PlayerGPUMatchSimulator:
         prod = rows_a * rows_b                  # (N, K)
         if self.composition == "lift" and base is not None:
             b = base.astype(prod.dtype)
-            prod = prod / cp.where(b > 0, b, b.dtype.type(1.0) if cp is np
-                                   else cp.asarray(b.dtype.type(1.0)))
+            prod = prod / cp.where(b > 0, b, cp.asarray(b.dtype.type(1.0)))
         return self.sample_categorical(prod, cp)
 
     def _combine_sample(self, table_a, idx_a, table_b, idx_b, base=None):
@@ -921,7 +929,7 @@ class PlayerGPUMatchSimulator:
 # =========================================================================
 #
 # A CPU port of ``PlayerGPUMatchSimulator`` with the same ball-by-ball
-# semantics as the numpy engine, compiled by numba and parallelised over
+# semantics as the GPU engine, compiled by numba and parallelised over
 # simulations with ``prange``.  The tables come from ``build_player_tables``
 # (or ``build_custom_player_tables`` with ``condition_state=True``) and are
 # converted to C-contiguous float32 copies by the class.
@@ -976,7 +984,7 @@ def _bin_index(edges, value):
     Counts the edges <= value (edges are monotone non-decreasing), which
     matches ``np.searchsorted(edges, value, side="right")``, then clamps to
     the last bin (``len(edges) - 1``), mirroring the builder's
-    ``state_bin_index`` convention and the numpy engine's clamped
+    ``state_bin_index`` convention and the GPU engine's clamped
     ``searchsorted`` lookups.
     """
     n = edges.shape[0]
@@ -1499,14 +1507,13 @@ def _simulate_all_multiday_p(wicketBatterP, scoreBatterP, wicketBowlerP,
 class NumbaPlayerMatchSimulator:
     """CPU (Numba) port of ``PlayerGPUMatchSimulator``.
 
-    Same tables, options and output schema as the numpy/GPU player engine,
+    Same tables, options and output schema as ``PlayerGPUMatchSimulator``,
     but the whole match is simulated inside ``prange``-parallelised numba
-    kernels — one iteration per simulated match — giving a ~100-200x speedup
-    over the vectorised numpy path.  Parameters mirror
+    kernels — one iteration per simulated match.  Parameters mirror
     ``PlayerGPUMatchSimulator.__init__`` except for ``use_gpu`` (always CPU).
 
     Correctness target is distributional equivalence: the kernels mirror the
-    numpy ball loop exactly, but the RNG streams differ per engine (a
+    GPU ball loop exactly, but the RNG streams differ per engine (a
     self-contained splitmix64-seeded LCG threaded explicitly per simulation),
     so the same seed does not reproduce results across engines — only across
     runs of this engine.
@@ -1530,7 +1537,7 @@ class NumbaPlayerMatchSimulator:
         self.lift = 1 if composition == "lift" else 0
 
         # ---- Conditioning flags (inferred from the RAW tables) -------------
-        # Mirrors the numpy engine's inference: an explicit dict key wins,
+        # Mirrors the GPU engine's inference: an explicit dict key wins,
         # otherwise a 3-D table means state conditioning.
         self.cond_state = bool(player_tables.get(
             "condition_state",
@@ -1699,11 +1706,11 @@ class NumbaPlayerMatchSimulator:
         * Multi-day (``Test``/``MDM``): Innings 1-4 + Winner (17 columns).
 
         ``seed`` is optional; when omitted a fresh non-deterministic seed is
-        drawn (mirrors the numpy engine, which only seeds when given one).
+        drawn (mirrors the GPU engine, which only seeds when given one).
         """
         if seed is None:
             # Non-deterministic default so repeated calls give different
-            # results (mirrors the numpy engine).
+            # results (mirrors the GPU engine).
             seed = int(np.random.default_rng().integers(0, 2**63))
 
         if matchtype in ("Test", "MDM"):

@@ -3,9 +3,9 @@ Entry point for the **player-based** Monte Carlo cricket match simulator.
 
 Same data pipeline and CLI as ``run_gpu_sim.py``, but builds per-*player*
 probability tables via ``prob_tables.ProbTableBuilder.build_player_tables``
-and simulates with ``player_gpu_matchsim.PlayerGPUMatchSimulator`` (GPU or
-vectorised NumPy) or, for ``use_gpu=False``, the Numba-compiled
-``player_gpu_matchsim.NumbaPlayerMatchSimulator`` (~20-75x the NumPy path,
+and simulates with ``player_gpu_matchsim.PlayerGPUMatchSimulator`` (GPU via
+CuPy) or, for ``use_gpu=False``, the Numba-compiled
+``player_gpu_matchsim.NumbaPlayerMatchSimulator`` (threaded CPU;
 distributionally equivalent; RNG streams differ per engine). Every ball
 outcome is conditioned on the individual batter on strike and the individual
 bowler facing them (their empirical distributions combined multiplicatively,
@@ -119,9 +119,8 @@ def make_player_simulator(ballresult, use_gpu=True, teams=None,
         )
     else:
         # CPU: numba-compiled per-match kernels (prange over simulations),
-        # distributionally equivalent to the numpy path but ~20-75x faster;
-        # the RNG stream differs per engine, so seeds are only reproducible
-        # within an engine.
+        # distributionally equivalent to the GPU engine; the RNG stream
+        # differs per engine, so seeds are only reproducible within an engine.
         sim = NumbaPlayerMatchSimulator(
             tables,
             team_ids=builder.team_ids,
@@ -146,9 +145,10 @@ def simulate(ballresult=None, teams=None, matchtype="T20", n_sims=10_000,
     ``teams`` may be a list of two team names (full-population player tables)
     or a **dict of custom team rosters** (tables built from exactly the
     listed players; see ``simulate_custom_teams``). If ``ballresult`` is not
-    supplied it is loaded first (``teams`` is then required). Falls back to
-    the NumPy/CPU engine automatically if the GPU engine fails to build or
-    run.
+    supplied it is loaded first (``teams`` is then required). ``use_gpu``
+    selects the engine explicitly: ``True`` (default) runs the CuPy GPU
+    engine, ``False`` the Numba CPU engine. Errors from the selected engine
+    propagate — there is no automatic fallback.
 
     ``declare_model``: None (default) enables the data-calibrated declaration
     model automatically for the multi-day formats (Test/MDM) — this is what
@@ -185,20 +185,10 @@ def simulate(ballresult=None, teams=None, matchtype="T20", n_sims=10_000,
                            list(ballresult["Batting Team"].unique()) +
                            list(ballresult["Bowling Team"].unique())))[:2])))
 
-    try:
-        sim, device = make_player_simulator(ballresult, use_gpu=use_gpu,
-                                            teams=teams,
-                                            bowler_weights=bowler_weights,
-                                            declare_model=declare_model)
-    except Exception as e:
-        if use_gpu:
-            print(f"\n[run_player_sim] GPU build/sim failed ({type(e).__name__}: "
-                  f"{str(e)[:200]}).")
-            print("[run_player_sim] Falling back to NumPy (CPU) ...")
-            sim, device = make_player_simulator(ballresult, use_gpu=False,
-                                                declare_model=declare_model)
-        else:
-            raise
+    sim, device = make_player_simulator(ballresult, use_gpu=use_gpu,
+                                        teams=teams,
+                                        bowler_weights=bowler_weights,
+                                        declare_model=declare_model)
 
     print(f"[run_player_sim] Simulating {n_sims} matches on {device} ...")
     return sim.simulate(n_sims=n_sims, matchtype=matchtype,
@@ -255,7 +245,8 @@ def main():
                         help="Disable the data-calibrated declaration model "
                              "(multi-day formats use it by default).")
     parser.add_argument("--cpu", action="store_true",
-                        help="Force NumPy (CPU) instead of CuPy/ROCm GPU.")
+                        help="Force the Numba (CPU) engine instead of the "
+                             "CuPy/ROCm GPU engine.")
     parser.add_argument("--output", default=None, help="Optional CSV output path.")
     args = parser.parse_args()
 

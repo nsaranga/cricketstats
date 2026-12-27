@@ -6,7 +6,7 @@ conditional distributions (wickets, runs, extras) from historical ball-level
 data once, so that per-ball sampling during simulation is a cheap tensor
 gather instead of repeated pandas `.loc` + `value_counts` calls.
 
-Tables produced (all on GPU via CuPy):
+Tables produced (on GPU via CuPy when ``use_gpu=True``, else NumPy):
 
 Team-level tables (``build_team_tables``):
     wicketP[over][bat_team][bowl_team] -> [NotOut, Out] probabilities
@@ -97,9 +97,10 @@ def state_bin_index(values, edges):
 class ProbTableBuilder:
     """Builds conditional probability tables from a ball-level DataFrame.
 
-    The builder is device-agnostic at construction time; it uses CuPy when
-    available and falls back to NumPy otherwise so the same code path works
-    on CPU-only machines for testing.
+    ``use_gpu=True`` (default) requires CuPy and builds the tables on the
+    GPU (a clear ImportError is raised if CuPy is unavailable — there is no
+    silent NumPy fallback). ``use_gpu=False`` builds them with NumPy on the
+    CPU, which is the path the Numba simulation engines consume.
     """
 
     def __init__(self, use_gpu=True):
@@ -107,13 +108,15 @@ class ProbTableBuilder:
         self.cp = None
         if use_gpu:
             try:
-                import cupy as cp  # noqa: F401
-                self.cp = cp
-            except ImportError:
-                print(
-                    "[prob_tables] CuPy not available; falling back to NumPy. "
-                    "Install with `pip install cupy-cuda12x` (or matching CUDA)."
-                )
+                import cupy as cp
+            except ImportError as exc:
+                raise ImportError(
+                    "ProbTableBuilder(use_gpu=True) requires CuPy. Install a "
+                    "CuPy build matching your CUDA/ROCm setup (e.g. `pip "
+                    "install cupy-cuda12x`), or pass use_gpu=False to build "
+                    "the tables with NumPy instead."
+                ) from exc
+            self.cp = cp
 
         # Encoded arrays (populated by extract())
         self.over = None
@@ -312,7 +315,8 @@ class ProbTableBuilder:
         Returns
         -------
         tuple
-            (wicketP, scoreP, extrasP) — all on GPU if CuPy is available.
+            (wicketP, scoreP, extrasP) — on the GPU when built with
+            ``use_gpu=True``, else NumPy.
         """
         cp = self.cp if self.cp is not None else np
 
@@ -1330,7 +1334,7 @@ class ProbTableBuilder:
         return np.asarray(arr)
 
     def _to_device_arr(self, arr):
-        """Return ``arr`` on the active backend (CuPy if available)."""
+        """Return ``arr`` on the active backend (CuPy when ``use_gpu=True``)."""
         if self.cp is not None:
             return self.cp.asarray(arr)
         return np.asarray(arr)

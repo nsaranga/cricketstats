@@ -276,8 +276,9 @@ def simulate(ballresult=None, teams=None, matchtype="T20", n_sims=10_000,
     """Run the Monte Carlo simulation end-to-end. Notebook-friendly one-call API.
 
     If ``ballresult`` is not supplied it is loaded first (``teams`` is then
-    required). Falls back to the Numba/CPU engine automatically if the GPU
-    engine fails to build or run.
+    required). ``use_gpu`` selects the engine explicitly: ``True`` (default)
+    runs the CuPy GPU engine, ``False`` the Numba CPU engine. Errors from the
+    selected engine propagate — there is no automatic fallback.
 
     ``matchtype`` ``"Test"``/``"MDM"`` simulate a 4-innings multi-day game
     (shared 450-over budget; draws possible). ``inningsorder`` fixes the
@@ -308,19 +309,9 @@ def simulate(ballresult=None, teams=None, matchtype="T20", n_sims=10_000,
                           list(ballresult["Batting Team"].unique()) +
                           list(ballresult["Bowling Team"].unique())))[:2]))
 
-    try:
-        sim, device = make_simulator(ballresult, use_gpu=use_gpu,
-                                     matchtype=matchtype,
-                                     declare_model=declare_model)
-    except Exception as e:
-        if use_gpu:
-            print(f"\n[run_gpu_sim] GPU build/sim failed ({type(e).__name__}: {str(e)[:200]}).")
-            print("[run_gpu_sim] Falling back to NumPy (CPU) ...")
-            sim, device = make_simulator(ballresult, use_gpu=False,
-                                         matchtype=matchtype,
-                                         declare_model=declare_model)
-        else:
-            raise
+    sim, device = make_simulator(ballresult, use_gpu=use_gpu,
+                                 matchtype=matchtype,
+                                 declare_model=declare_model)
 
     print(f"[run_gpu_sim] Simulating {n_sims} matches on {device} ...")
     return sim.simulate(n_sims=n_sims, matchtype=matchtype,
@@ -370,7 +361,8 @@ def main():
                         help="Disable the data-calibrated declaration model "
                              "(multi-day formats use it by default).")
     parser.add_argument("--cpu", action="store_true",
-                        help="Force NumPy (CPU) instead of CuPy/ROCm GPU.")
+                        help="Force the Numba (CPU) engine instead of the "
+                             "CuPy/ROCm GPU engine.")
     parser.add_argument("--output", default=None, help="Optional CSV output path.")
     args = parser.parse_args()
 
@@ -387,7 +379,7 @@ def main():
         print("[run_gpu_sim] No ball-level data found. Check teams/dates/database.")
         return
 
-    # 2-3. Build tables + simulate; auto-fall back to CPU if GPU fails.
+    # 2-3. Build tables + simulate on the selected engine (GPU or Numba/CPU).
     results = simulate(
         ballresult=ballresult, teams=teams, matchtype=args.matchtype,
         n_sims=args.simulations, seed=args.seed, use_gpu=not args.cpu,
@@ -402,9 +394,7 @@ def main():
         print(f"\n[run_gpu_sim] Results written to {args.output}")
 
     # Release GPU resources cleanly before exit (avoids ROCm signal-leak warning).
-    # Always called: it is a safe no-op when CuPy is unavailable, and it also
-    # frees any GPU memory allocated before a mid-run failure forced the CPU
-    # fallback (which is exactly the leak case this cleanup exists to prevent).
+    # Always called: it is a safe no-op when CuPy is unavailable.
     _gpu_cleanup()
 
 

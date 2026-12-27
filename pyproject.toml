@@ -18,6 +18,10 @@ classifiers = [
     "Operating System :: OS Independent",
 ]
 
+[project.optional-dependencies]
+cpu = ["numba"]
+gpu = ["cupy-cuda12x"]
+
 [project.urls]
 "Homepage" = "https://github.com/nsaranga/cricketstats/"
 "Bug Tracker" = "https://github.com/nsaranga/cricketstats/issues"

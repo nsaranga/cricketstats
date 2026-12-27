@@ -12,10 +12,11 @@ Submodules:
 * ``prob_tables`` — ``ProbTableBuilder``: conditional probability tables
   (team-level and player-level) built from historical ball-level data.
 * ``gpu_matchsim`` — ``GPUMatchSimulator`` / ``NumbaMatchSimulator``:
-  team-based Monte Carlo match simulation (GPU via CuPy, or NumPy/Numba).
-* ``player_gpu_matchsim`` — ``PlayerGPUMatchSimulator``: player-based Monte
-  Carlo match simulation (each ball conditioned on the individual batter and
-  bowler).
+  team-based Monte Carlo match simulation (GPU via CuPy, or Numba on CPU).
+* ``player_gpu_matchsim`` — ``PlayerGPUMatchSimulator`` /
+  ``NumbaPlayerMatchSimulator``: player-based Monte Carlo match simulation
+  (GPU via CuPy / Numba on CPU; each ball conditioned on the individual
+  batter and bowler).
 * ``run_gpu_sim`` / ``run_player_sim`` — CLI / notebook entry points for the
   team-based and player-based simulations.
 * ``declaration_model`` — data-calibrated per-over declaration hazard table

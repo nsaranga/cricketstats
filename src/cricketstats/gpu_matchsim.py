@@ -6,8 +6,8 @@ contains two interchangeable engines that consume the *same* conditional
 probability tables produced by ``prob_tables.ProbTableBuilder``:
 
 * ``GPUMatchSimulator`` — batches all N simulations simultaneously as the
-  leading axis of tensors (CuPy, or NumPy when no GPU is requested) and
-  samples per-step probability rows with vectorised ops.
+  leading axis of CuPy tensors and samples per-step probability rows with
+  vectorised ops. Requires CuPy; there is no NumPy fallback.
 * ``NumbaMatchSimulator`` — parallelises across simulations instead: a
   single ``@njit(parallel=True)`` function runs every match in its own
   thread via ``prange``, each executing a tight scalar ball-by-ball loop.
@@ -78,15 +78,22 @@ from declaration_model import (LEAD_BIN_WIDTH, OVERS_BIN_WIDTH,
                                load_hazard)
 
 
-def _get_backend(use_gpu=True):
-    """Return CuPy if available (and requested), else NumPy."""
-    if use_gpu:
-        try:
-            import cupy as cp  # noqa: F401
-            return cp
-        except ImportError:
-            pass
-    return np
+def _require_cupy():
+    """Import and return CuPy, raising a clear error if it is unavailable.
+
+    There is deliberately no NumPy fallback: ``GPUMatchSimulator`` is the
+    GPU (CuPy) engine. For CPU simulation use ``NumbaMatchSimulator``.
+    """
+    try:
+        import cupy as cp
+    except ImportError as exc:
+        raise ImportError(
+            "GPUMatchSimulator requires CuPy (GPU). Install a CuPy build "
+            "matching your CUDA/ROCm setup (e.g. `pip install cupy-cuda12x`), "
+            "or construct NumbaMatchSimulator instead to run on the CPU with "
+            "Numba."
+        ) from exc
+    return cp
 
 
 # Numba is optional: the vectorised engine works without it. Only
@@ -181,7 +188,9 @@ class GPUMatchSimulator:
         is the per-innings over cap; for multi-day types (Test/MDM) it is the
         whole-match over budget shared by all four innings (default 450).
     use_gpu : bool
-        Use CuPy when available; otherwise fall back to NumPy.
+        Must be True: this class is the GPU (CuPy) engine and requires CuPy
+        (a clear ImportError is raised if it is unavailable). For CPU
+        simulation construct ``NumbaMatchSimulator`` instead.
     innings_values : list of int, optional
         Raw 1-based innings labels used by the data (e.g. ``[1, 2]`` for
         limited-overs, ``[1, 2, 3, 4]`` for Test/MDM). Pass
@@ -199,17 +208,22 @@ class GPUMatchSimulator:
 
     Notes
     -----
-    The probability tables may be NumPy or CuPy arrays: they are moved to the
-    active backend (``use_gpu``) on construction, so the same tables can drive
-    either this engine or ``NumbaMatchSimulator`` (in this module).
+    The probability tables may be NumPy or CuPy arrays: they are moved to
+    the GPU on construction, so the same tables can drive either this engine
+    or ``NumbaMatchSimulator`` (in this module).
     """
 
     def __init__(self, wicketP, scoreP, extrasP, team_ids, id_teams,
                  overs_map=None, use_gpu=True, innings_values=None,
                  declare_model=False):
-        self.cp = _get_backend(use_gpu)
-        # Move tables onto the active backend so the engine works whether the
-        # tables were built with NumPy or CuPy (notebook users mix and match).
+        if not use_gpu:
+            raise ValueError(
+                "GPUMatchSimulator is the GPU (CuPy) engine. For CPU "
+                "simulation use NumbaMatchSimulator instead."
+            )
+        self.cp = _require_cupy()
+        # Move tables onto the GPU so the engine works whether the tables
+        # were built with NumPy or CuPy (notebook users mix and match).
         self.wicketP = self._to_device(wicketP)
         self.scoreP = self._to_device(scoreP)
         self.extrasP = self._to_device(extrasP)
@@ -249,16 +263,11 @@ class GPUMatchSimulator:
     # Device handling
     # ------------------------------------------------------------------
     def _to_device(self, t):
-        """Return ``t`` as an array on the active backend (CuPy or NumPy).
+        """Return ``t`` as a CuPy array on the GPU.
 
-        Accepts NumPy or CuPy arrays transparently: a CuPy array handed to a
-        NumPy-only build is pulled back with ``.get()``, and NumPy tables are
-        uploaded with ``cp.asarray`` when the CuPy backend is active.
+        Accepts NumPy or CuPy arrays transparently: NumPy tables are uploaded
+        with ``cp.asarray``, and CuPy tables pass through copy-free.
         """
-        if self.cp is np:
-            if hasattr(t, "get"):          # CuPy array, NumPy backend
-                t = t.get()
-            return np.asarray(t)
         return self.cp.asarray(t)          # no-op copy-free pass-through for CuPy
 
     # ------------------------------------------------------------------
@@ -486,7 +495,7 @@ class GPUMatchSimulator:
         side). An explicit ``inningsorder`` fixes the batting order for
         every simulation.
 
-        ``bat_ids``/``bowl_ids`` are integer arrays on the active backend;
+        ``bat_ids``/``bowl_ids`` are integer arrays on the GPU;
         ``names`` is a NumPy array of team names.
         """
         id_a = int(self.team_ids[team_a])
